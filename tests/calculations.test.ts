@@ -16,6 +16,7 @@ import {
   calculateIPOProfit,
   getFireRatingInfo,
   deriveIPOStatusFromDates,
+  buildMarketSubscriptionTrend30d,
 } from '../src/lib/calculations';
 import { ipoStore } from '../src/lib/store';
 import {
@@ -26,6 +27,7 @@ import {
   revokeAdminEmail,
   listAuthorizedAdminEmails,
 } from '../src/server-auth';
+import { buildIPOFinancialProductSchema } from '../src/lib/seo';
 
 function runTests() {
   console.log('🧪 Starting IPO Tracker India Test Suite...\n');
@@ -700,6 +702,177 @@ Test 1,SME,BSE`;
       sched.rows[5].amount === 1100000
   );
   ipoStore.deleteIPO(multiplesIpo.id, boardActor);
+
+  // 15. JSON-LD FinancialProduct Structured Data Verification
+  const schemaIpo = ipoStore.createIPO(
+    {
+      companyName: 'Schema Test Energy Ltd',
+      category: 'Mainboard',
+      exchange: 'NSE, BSE',
+      status: 'ongoing',
+      announcement_status: 'confirmed',
+      open_date: '2026-12-01',
+      close_date: '2026-12-03',
+      allotment_date: '2026-12-04',
+      listing_date: '2026-12-08',
+      price_band_min: 190,
+      price_band_max: 200,
+      lot_size: 75,
+      issue_size: 850,
+      registrar_name: 'KFin Technologies Limited',
+    },
+    boardActor
+  );
+  const fpSchema = buildIPOFinancialProductSchema(schemaIpo);
+  assert(
+    'FinancialProduct JSON-LD includes @type, priceBand, startDate, endDate, and listingDate',
+    fpSchema['@context'] === 'https://schema.org' &&
+      fpSchema['@type'] === 'FinancialProduct' &&
+      fpSchema.priceBand === '₹190 - ₹200' &&
+      fpSchema.startDate === '2026-12-01' &&
+      fpSchema.endDate === '2026-12-03' &&
+      fpSchema.listingDate === '2026-12-08'
+  );
+  const fpOffers = fpSchema.offers as Record<string, any> | undefined;
+  assert(
+    'FinancialProduct JSON-LD includes Offer with INR priceSpecification and validity window',
+    Boolean(fpOffers) &&
+      fpOffers?.priceCurrency === 'INR' &&
+      fpOffers?.price === 200 &&
+      fpOffers?.validFrom === '2026-12-01' &&
+      fpOffers?.validThrough === '2026-12-03' &&
+      fpOffers?.priceSpecification?.minPrice === 190 &&
+      fpOffers?.priceSpecification?.maxPrice === 200
+  );
+  ipoStore.deleteIPO(schemaIpo.id, boardActor);
+
+  const sparseIpo = ipoStore.createIPO(
+    {
+      companyName: 'Sparse Draft Corp',
+      category: 'SME',
+      exchange: 'BSE SME',
+      status: 'upcoming',
+      announcement_status: 'awaiting_details',
+    },
+    boardActor
+  );
+  const sparseSchema = buildIPOFinancialProductSchema(sparseIpo);
+  assert(
+    'FinancialProduct JSON-LD omits undefined priceBand and dates when not announced',
+    sparseSchema['@type'] === 'FinancialProduct' &&
+      sparseSchema.priceBand === undefined &&
+      sparseSchema.startDate === undefined &&
+      sparseSchema.endDate === undefined &&
+      sparseSchema.listingDate === undefined
+  );
+  ipoStore.deleteIPO(sparseIpo.id, boardActor);
+
+  // 16. 30-Day Market Overview Subscription Demand Trend
+  const trendRefDate = new Date('2026-11-28T10:00:00+05:30');
+  const emptyTrend = buildMarketSubscriptionTrend30d([], { referenceDate: trendRefDate });
+  assert(
+    '30-day market subscription trend always generates 30 chronological days with empty state when no IPOs exist',
+    emptyTrend.points.length === 30 &&
+      emptyTrend.points[0].dateKey === '2026-10-30' &&
+      emptyTrend.points[29].dateKey === '2026-11-28' &&
+      emptyTrend.hasDemandData === false &&
+      emptyTrend.peakDay === null
+  );
+
+  const mbActive = ipoStore.createIPO(
+    {
+      companyName: 'Orion Infra Mainboard Ltd',
+      category: 'Mainboard',
+      exchange: 'NSE, BSE',
+      status: 'ongoing',
+      announcement_status: 'confirmed',
+      open_date: '2026-11-26',
+      close_date: '2026-11-28',
+      issue_size: 500,
+    },
+    boardActor
+  );
+  ipoStore.addSubscriptionSnapshot(
+    {
+      ipo_id: mbActive.id,
+      qib_multiple: 1.5,
+      nii_multiple: 3.0,
+      retail_multiple: 4.5,
+      total_multiple: 3.2,
+      day_number: 1,
+      observed_at: '2026-11-26T17:00:00+05:30',
+    },
+    boardActor
+  );
+  ipoStore.addSubscriptionSnapshot(
+    {
+      ipo_id: mbActive.id,
+      qib_multiple: 20.0,
+      nii_multiple: 15.0,
+      retail_multiple: 8.0,
+      total_multiple: 14.5,
+      day_number: 3,
+      observed_at: '2026-11-28T16:30:00+05:30',
+    },
+    boardActor
+  );
+
+  const smeActive = ipoStore.createIPO(
+    {
+      companyName: 'Kaveri Precision SME Ltd',
+      category: 'SME',
+      exchange: 'NSE Emerge',
+      status: 'ongoing',
+      announcement_status: 'confirmed',
+      open_date: '2026-11-27',
+      close_date: '2026-11-29',
+      issue_size: 40,
+    },
+    boardActor
+  );
+  ipoStore.addSubscriptionSnapshot(
+    {
+      ipo_id: smeActive.id,
+      qib_multiple: 0.5,
+      nii_multiple: 12.0,
+      retail_multiple: 18.0,
+      total_multiple: 11.5,
+      day_number: 1,
+      observed_at: '2026-11-27T17:00:00+05:30',
+    },
+    boardActor
+  );
+
+  const trendAll = buildMarketSubscriptionTrend30d(ipoStore.getAllIPOs(), {
+    referenceDate: trendRefDate,
+  });
+  const day27 = trendAll.points.find((p) => p.dateKey === '2026-11-27');
+  const day28 = trendAll.points.find((p) => p.dateKey === '2026-11-28');
+  assert(
+    '30-day market overview aggregates overlapping active IPO demand and carries forward inside active bidding window',
+    trendAll.hasDemandData === true &&
+      trendAll.distinctActiveIposCount === 2 &&
+      Boolean(day27) &&
+      day27?.totalDemand === 14.7 && // 3.2 (carried from Day 1 of Mainboard) + 11.5 (SME Day 1)
+      day27?.activeIpoCount === 2 &&
+      Boolean(day28) &&
+      day28?.totalDemand === 26.0 && // 14.5 (Mainboard Day 3) + 11.5 (SME carried on Day 2)
+      day28?.estimatedBidValueCr === 7710 && // 500 * 14.5 + 40 * 11.5 = 7250 + 460
+      trendAll.peakDay?.dateKey === '2026-11-28'
+  );
+
+  const trendSmeOnly = buildMarketSubscriptionTrend30d(ipoStore.getAllIPOs(), {
+    category: 'SME',
+    referenceDate: trendRefDate,
+  });
+  assert(
+    '30-day market overview respects Mainboard/SME category filter cleanly',
+    trendSmeOnly.distinctActiveIposCount === 1 &&
+      trendSmeOnly.peakDay?.totalDemand === 11.5
+  );
+
+  ipoStore.deleteIPO(mbActive.id, boardActor);
+  ipoStore.deleteIPO(smeActive.id, boardActor);
 
   console.log(`\n========================================`);
   console.log(`Total: ${passed + failed} | Passed: ${passed} | Failed: ${failed}`);

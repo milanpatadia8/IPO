@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { IPO, IPOCategory, IPOStatus, AdminUser, SubscriptionSnapshot } from '../../types/ipo';
 import { api } from '../../lib/api';
+import { useAuth } from '../../lib/auth';
 import { formatIndianTimestamp } from '../../lib/calculations';
 import { BarChart3, CheckCircle2, Search, RotateCcw } from 'lucide-react';
 
@@ -9,6 +10,8 @@ interface AdminSubscriptionsPageProps {
 }
 
 export const AdminSubscriptionsPage: React.FC<AdminSubscriptionsPageProps> = ({ adminUser }) => {
+  const { can } = useAuth();
+  const canCreate = can('subscription_data', 'create');
   const [ipos, setIPOs] = useState<IPO[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedIpoId, setSelectedIpoId] = useState('');
@@ -247,6 +250,7 @@ export const AdminSubscriptionsPage: React.FC<AdminSubscriptionsPageProps> = ({ 
       </div>
 
       {/* Subscription Input Form Card */}
+      {canCreate ? (
       <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
           <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
@@ -405,6 +409,11 @@ export const AdminSubscriptionsPage: React.FC<AdminSubscriptionsPageProps> = ({ 
           </div>
         </form>
       </div>
+      ) : (
+        <div className="bg-slate-50 border border-slate-200 rounded-lg px-4 py-3 text-xs text-slate-600">
+          Your role has read-only access to Subscription Data. Contact a Super Admin to request recording permissions.
+        </div>
+      )}
 
       {/* Snapshot History Table */}
       <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">

@@ -13,6 +13,10 @@ import {
   Users,
   CloudOff,
   UserPen,
+  UserCheck,
+  Shield,
+  BookOpen,
+  Activity,
 } from 'lucide-react';
 import { AdminUser } from '../../types/ipo';
 import { useAuth } from '../../lib/auth';
@@ -36,19 +40,26 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
   navigate,
   children,
 }) => {
-  const { isCloudConnected, signInWithGoogle, authBusy } = useAuth();
+  const { isCloudConnected, signInWithGoogle, authBusy, access, isSuperAdmin, canAccessTab } =
+    useAuth();
 
-  const tabs = [
-    { id: 'overview', label: 'Admin Overview', icon: LayoutDashboard },
-    { id: 'ipos', label: 'IPO Management', icon: Layers },
-    { id: 'clients', label: 'Clients & Fees', icon: Users },
-    { id: 'gmp', label: 'Unlisted Price Desk', icon: TrendingUp },
-    { id: 'subscriptions', label: 'Subscriptions', icon: BarChart3 },
-    { id: 'policies', label: 'Terms & Page Content', icon: FileText },
-    { id: 'imports', label: 'API Sync & CSV Imports', icon: UploadCloud },
-    { id: 'audit', label: 'Audit Trail', icon: History },
-    { id: 'settings', label: 'Admin Access & Settings', icon: Settings },
+  const allTabs = [
+    { id: 'overview', label: 'Admin Overview', icon: LayoutDashboard, superOnly: false },
+    { id: 'analytics', label: 'Visitor Analytics', icon: Activity, superOnly: false },
+    { id: 'ipos', label: 'IPO Management', icon: Layers, superOnly: false },
+    { id: 'gmp', label: 'Unlisted Price Desk', icon: TrendingUp, superOnly: false },
+    { id: 'subscriptions', label: 'Subscriptions', icon: BarChart3, superOnly: false },
+    { id: 'articles', label: 'Articles & SEO', icon: BookOpen, superOnly: false },
+    { id: 'clients', label: 'Clients & Reports', icon: Users, superOnly: false },
+    { id: 'employees', label: 'Employees & Roles', icon: Shield, superOnly: false },
+    { id: 'founders', label: 'Our Founders', icon: UserCheck, superOnly: true },
+    { id: 'policies', label: 'Terms & Page Content', icon: FileText, superOnly: true },
+    { id: 'imports', label: 'API Sync & CSV Imports', icon: UploadCloud, superOnly: false },
+    { id: 'audit', label: 'Audit Trail', icon: History, superOnly: false },
+    { id: 'settings', label: 'Website Settings', icon: Settings, superOnly: false },
   ];
+
+  const visibleTabs = allTabs.filter((tab) => canAccessTab(tab.id));
 
   return (
     <div className="min-h-screen bg-[#F7F4EE] flex flex-col text-[#1C1917]">
@@ -68,8 +79,14 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
             <span className="font-display font-bold text-base tracking-tight text-[#1C1917]">
               IPO Insiders Console
             </span>
-            <span className="text-xs font-medium bg-[#EEF6F0] text-[#14532D] border border-[#C6E2CE] px-2 py-0.5 rounded-md">
-              Admin
+            <span
+              className={`text-xs font-medium border px-2 py-0.5 rounded-md ${
+                isSuperAdmin
+                  ? 'bg-[#FDF6E9] text-[#9A5B13] border-[#E6CA9B]'
+                  : 'bg-[#EEF6F0] text-[#14532D] border-[#C6E2CE]'
+              }`}
+            >
+              {access.roleName || adminUser.role_name || 'Staff'}
             </span>
           </div>
         </div>
@@ -83,7 +100,9 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
               className="hidden sm:flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg hover:bg-[#EFEAE0] transition-colors text-right"
             >
               <div>
-                <div className="text-sm font-medium text-[#1C1917] leading-tight">{adminUser.full_name}</div>
+                <div className="text-sm font-medium text-[#1C1917] leading-tight">
+                  {adminUser.full_name}
+                </div>
                 <div className="text-xs text-[#78716C] leading-tight">{adminUser.email}</div>
               </div>
               <UserPen className="w-4 h-4 text-[#14532D]" />
@@ -109,35 +128,55 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
       {/* Main Admin Workspace with Sidebar */}
       <div className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 flex flex-col md:flex-row gap-6">
         {/* Sidebar Nav */}
-        <aside className="w-full md:w-60 shrink-0 space-y-1">
+        <aside className="w-full md:w-64 shrink-0 space-y-1">
           <div className="text-xs font-medium text-[#78716C] uppercase tracking-wider px-3 py-2">
             Backend Management
           </div>
-          {tabs.map((tab) => {
+          {visibleTabs.map((tab) => {
             const Icon = tab.icon;
             const isActive = currentAdminTab === tab.id;
             return (
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => setAdminTab(tab.id)}
-                className={`w-full flex items-center gap-2.5 px-3 py-2.5 text-sm font-medium rounded-lg transition-colors text-left ${
+                onClick={() => {
+                  setAdminTab(tab.id);
+                  window.history.replaceState({}, '', `/admin?tab=${encodeURIComponent(tab.id)}`);
+                }}
+                className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 text-sm font-medium rounded-lg transition-colors text-left ${
                   isActive
                     ? 'bg-[#14532D] text-white shadow-xs'
                     : 'text-[#57534E] hover:bg-white hover:text-[#1C1917] border border-transparent hover:border-[#E6DFD3]'
                 }`}
               >
-                <Icon className={`w-4 h-4 ${isActive ? 'text-[#E8D5B0]' : 'text-[#78716C]'}`} />
-                <span>{tab.label}</span>
+                <span className="flex items-center gap-2.5 min-w-0">
+                  <Icon
+                    className={`w-4 h-4 shrink-0 ${isActive ? 'text-[#E8D5B0]' : 'text-[#78716C]'}`}
+                  />
+                  <span className="truncate">{tab.label}</span>
+                </span>
+                {tab.superOnly && (
+                  <span
+                    className={`text-[10px] font-semibold uppercase tracking-wider shrink-0 ${
+                      isActive ? 'text-[#E8D5B0]' : 'text-[#9A5B13]'
+                    }`}
+                  >
+                    Super
+                  </span>
+                )}
               </button>
             );
           })}
 
           <div className="pt-5 px-1">
             <div className="p-3.5 bg-white rounded-xl border border-[#E6DFD3] text-xs text-[#57534E] space-y-1">
-              <span className="font-semibold text-[#1C1917] block">Permanent Cloud Storage</span>
+              <span className="font-semibold text-[#1C1917] block">
+                Role: {access.roleName}
+              </span>
               <span>
-                All IPOs, unlisted prices, subscriptions, client fee records, and admin roles are saved permanently in Cloud Firestore and survive app republishes.
+                {isSuperAdmin
+                  ? 'Full Super Admin governance including all website pages, RBAC roles, and employee permissions.'
+                  : 'Access is enforced by your assigned RBAC role across both backend APIs and Firestore security rules.'}
               </span>
             </div>
           </div>

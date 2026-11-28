@@ -18,6 +18,21 @@ import {
 } from './firebase';
 import { api } from './api';
 import { AdminUser } from '../types/ipo';
+import {
+  RBACModule,
+  RBACAction,
+  RBACRoleDefinition,
+  EffectiveAccess,
+  SUPER_ADMIN_ROLE_ID,
+  getDefaultRoleById,
+  sanitizePermissionsMatrix,
+  toEmployeeKey,
+  buildUserAccess,
+  buildSuperAdminAccess,
+  buildRoleEffectiveAccess,
+  hasPermission,
+  canAccessAdminTab,
+} from './rbac';
 
 const MOBILE_AUTH_DOMAIN = 'mobile.ipoinsiders.app';
 
@@ -30,6 +45,10 @@ export interface AppUserProfile {
   photoURL: string;
   role: 'user' | 'admin';
   isActive: boolean;
+  rbacRoleId?: string;
+  roleName?: string;
+  isSuperAdmin?: boolean;
+  access?: EffectiveAccess;
 }
 
 export function formatUserContact(email?: string | null, phone?: string | null): string {
@@ -45,6 +64,97 @@ export function formatUserContact(email?: string | null, phone?: string | null):
   return cleanEmail;
 }
 
+async function resolveRoleDocFromFirestore(roleId: string): Promise<RBACRoleDefinition | undefined> {
+  if (roleId === SUPER_ADMIN_ROLE_ID) {
+    return getDefaultRoleById(SUPER_ADMIN_ROLE_ID);
+  }
+  try {
+    const roleSnap = await getDoc(doc(db, 'rbac_roles', roleId));
+    if (roleSnap.exists()) {
+      const data = roleSnap.data() as Record<string, unknown>;
+      return {
+        id: String(data.id || roleId),
+        name: String(data.name || roleId),
+        description: typeof data.description === 'string' ? data.description : '',
+        is_system: data.is_system === true,
+        is_super_admin: data.is_super_admin === true || roleId === SUPER_ADMIN_ROLE_ID,
+        permissions: sanitizePermissionsMatrix(data.permissions),
+        created_at: String(data.created_at || ''),
+        updated_at: String(data.updated_at || ''),
+      };
+    }
+  } catch {
+    // Fall back to built-in role defaults when rbac_roles doc has not been customized yet
+  }
+  return getDefaultRoleById(roleId);
+}
+
+async function resolveFirebaseAccess(fbUser: FirebaseUser): Promise<EffectiveAccess> {
+  const email = (fbUser.email || '').trim().toLowerCase();
+  if (!fbUser.emailVerified || !email) {
+    return buildUserAccess();
+  }
+
+  // 1. Primary owner is always Super Admin
+  if (email === BOOTSTRAP_ADMIN_EMAIL) {
+    return buildSuperAdminAccess();
+  }
+
+  // 2. Check RBAC employee directory (/employees/{emailKey})
+  const empKey = toEmployeeKey(email);
+  try {
+    const empSnap = await getDoc(doc(db, 'employees', empKey));
+    if (empSnap.exists()) {
+      const empData = empSnap.data() as Record<string, unknown>;
+      const status = empData.status === 'active' ? 'active' : 'inactive';
+      const roleId = String(empData.role_id || 'viewer');
+      const roleDef = await resolveRoleDocFromFirestore(roleId);
+      if (status !== 'active') {
+        return {
+          isStaff: false,
+          isSuperAdmin: false,
+          roleId,
+          roleName: roleDef?.name || roleId,
+          status: 'inactive',
+          permissions: buildUserAccess().permissions,
+        };
+      }
+      if (roleDef) {
+        return buildRoleEffectiveAccess(roleDef, 'active');
+      }
+      return buildUserAccess();
+    }
+  } catch {
+    // Non-fatal: continue checking legacy admin collections
+  }
+
+  // 3. Backwards compatibility: check legacy /admins/{uid} and /authorized_admins/{emailKey}
+  // Legacy admins map to the non-Super Admin 'admin' role (cannot edit website pages or elevate to Super Admin)
+  let isLegacyAdmin = false;
+  try {
+    const adminSnap = await getDoc(doc(db, 'admins', fbUser.uid));
+    if (adminSnap.exists()) isLegacyAdmin = true;
+  } catch {
+    // continue
+  }
+
+  if (!isLegacyAdmin) {
+    try {
+      const authSnap = await getDoc(doc(db, 'authorized_admins', toAuthorizedAdminKey(email)));
+      if (authSnap.exists()) isLegacyAdmin = true;
+    } catch {
+      // Permission denied means email is not in authorized_admins
+    }
+  }
+
+  if (isLegacyAdmin) {
+    const adminRole = (await resolveRoleDocFromFirestore('admin')) || getDefaultRoleById('admin')!;
+    return buildRoleEffectiveAccess(adminRole, 'active');
+  }
+
+  return buildUserAccess();
+}
+
 async function resolveAndSyncFirebaseUser(fbUser: FirebaseUser): Promise<AppUserProfile> {
   const email = (fbUser.email || '').trim().toLowerCase();
   const safeDisplayName = (
@@ -54,37 +164,11 @@ async function resolveAndSyncFirebaseUser(fbUser: FirebaseUser): Promise<AppUser
   ).slice(0, 120);
   const safePhotoURL = (fbUser.photoURL || '').trim().slice(0, 500);
 
-  let isAuthorizedAdmin = Boolean(fbUser.emailVerified && email === BOOTSTRAP_ADMIN_EMAIL);
-
-  // Check /admins/{uid} marker (owner can always read own admin marker)
-  if (!isAuthorizedAdmin && fbUser.emailVerified) {
-    try {
-      const adminSnap = await getDoc(doc(db, 'admins', fbUser.uid));
-      if (adminSnap.exists()) {
-        isAuthorizedAdmin = true;
-      }
-    } catch {
-      // Non-fatal: continue checking authorized_admins
-    }
-  }
-
-  // Check /authorized_admins/{emailKey} (rules allow get iff user isAdmin(), which checks authorized_admins)
-  if (!isAuthorizedAdmin && fbUser.emailVerified && email) {
-    try {
-      const key = toAuthorizedAdminKey(email);
-      const authSnap = await getDoc(doc(db, 'authorized_admins', key));
-      if (authSnap.exists()) {
-        isAuthorizedAdmin = true;
-      }
-    } catch {
-      // Permission denied simply indicates this email is not in authorized_admins
-    }
-  }
-
-  const resolvedRole: 'admin' | 'user' = isAuthorizedAdmin ? 'admin' : 'user';
+  const access = await resolveFirebaseAccess(fbUser);
+  const resolvedRole: 'admin' | 'user' = access.isStaff ? 'admin' : 'user';
   let finalDisplayName = safeDisplayName;
   let finalPhotoURL = safePhotoURL;
-  let finalIsActive = true;
+  let finalIsActive = access.status !== 'inactive';
   let finalPhone: string | undefined;
 
   // Sync persistent /users/{uid} profile document in Cloud Firestore
@@ -97,7 +181,7 @@ async function resolveAndSyncFirebaseUser(fbUser: FirebaseUser): Promise<AppUser
         email: email || `${fbUser.uid}@users.ipoinsiders.app`,
         displayName: safeDisplayName,
         role: resolvedRole,
-        isActive: true,
+        isActive: finalIsActive,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       };
@@ -109,7 +193,7 @@ async function resolveAndSyncFirebaseUser(fbUser: FirebaseUser): Promise<AppUser
       const existingData = existingSnap.data();
       finalDisplayName = (existingData.displayName as string) || safeDisplayName;
       finalPhotoURL = (existingData.photoURL as string) || safePhotoURL;
-      finalIsActive = existingData.isActive !== false;
+      finalIsActive = existingData.isActive !== false && access.status !== 'inactive';
       finalPhone = (existingData.phone as string | undefined) || undefined;
 
       const patch: Record<string, unknown> = {};
@@ -131,8 +215,8 @@ async function resolveAndSyncFirebaseUser(fbUser: FirebaseUser): Promise<AppUser
     handleFirestoreError(err, OperationType.WRITE, `users/${fbUser.uid}`);
   }
 
-  // Ensure /admins/{uid} document exists for verified admins (persisted in Cloud Firestore)
-  if (resolvedRole === 'admin' && fbUser.emailVerified && email) {
+  // Ensure /admins/{uid} marker exists for bootstrap Super Admin or legacy authorized_admins
+  if (access.isSuperAdmin && fbUser.emailVerified && email) {
     try {
       const adminRef = doc(db, 'admins', fbUser.uid);
       const adminSnap = await getDoc(adminRef);
@@ -145,11 +229,11 @@ async function resolveAndSyncFirebaseUser(fbUser: FirebaseUser): Promise<AppUser
         });
       }
     } catch {
-      // Non-fatal if bootstrap/authorized_admins already grants admin privileges
+      // Non-fatal
     }
   }
 
-  // Best-effort optional backend session sync (non-fatal if server restarts)
+  // Best-effort optional backend session sync
   try {
     const idToken = await fbUser.getIdToken();
     const res = await fetch('/api/auth/google', {
@@ -176,14 +260,49 @@ async function resolveAndSyncFirebaseUser(fbUser: FirebaseUser): Promise<AppUser
     photoURL: finalPhotoURL,
     role: resolvedRole,
     isActive: finalIsActive,
+    rbacRoleId: access.roleId,
+    roleName: access.roleName,
+    isSuperAdmin: access.isSuperAdmin,
+    access,
+  };
+}
+
+function hydrateProfileAccess(user: AppUserProfile): AppUserProfile {
+  if (user.access && typeof user.access === 'object') {
+    return {
+      ...user,
+      rbacRoleId: user.access.roleId,
+      roleName: user.access.roleName,
+      isSuperAdmin: user.access.isSuperAdmin,
+      role: user.access.isStaff ? 'admin' : 'user',
+    };
+  }
+  const fallbackAccess =
+    user.email.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL
+      ? buildSuperAdminAccess()
+      : user.role === 'admin'
+      ? buildRoleEffectiveAccess(getDefaultRoleById('admin')!, 'active')
+      : buildUserAccess();
+
+  return {
+    ...user,
+    rbacRoleId: fallbackAccess.roleId,
+    roleName: fallbackAccess.roleName,
+    isSuperAdmin: fallbackAccess.isSuperAdmin,
+    access: fallbackAccess,
   };
 }
 
 interface AuthContextValue {
   profile: AppUserProfile | null;
   adminUser: AdminUser | null;
+  access: EffectiveAccess;
   isSignedIn: boolean;
   isAdmin: boolean;
+  isSuperAdmin: boolean;
+  can: (module: RBACModule, action: RBACAction) => boolean;
+  canAccessTab: (tabId: string) => boolean;
+  refreshAccess: () => Promise<void>;
   isCloudConnected: boolean;
   adminClaimed: boolean;
   authReady: boolean;
@@ -220,6 +339,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [authError, setAuthError] = useState<string>('');
   const manualCredSessionRef = useRef<boolean>(false);
 
+  const access: EffectiveAccess = profile?.access || buildUserAccess();
+
+  useEffect(() => {
+    api.setCurrentAccess(access);
+  }, [access]);
+
   const refreshAuthStatus = useCallback(async () => {
     try {
       const res = await fetch('/api/auth/status');
@@ -229,6 +354,36 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     } catch {
       // ignore transient network check
+    }
+  }, []);
+
+  const refreshAccess = useCallback(async () => {
+    const fbUser = auth.currentUser;
+    if (fbUser) {
+      try {
+        const synced = await resolveAndSyncFirebaseUser(fbUser);
+        setProfile(synced);
+      } catch {
+        // non-fatal
+      }
+      return;
+    }
+
+    const token = api.getAuthToken();
+    if (token) {
+      try {
+        const res = await fetch('/api/auth/me', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { user?: AppUserProfile };
+          if (data.user) {
+            setProfile(hydrateProfileAccess(data.user));
+          }
+        }
+      } catch {
+        // non-fatal
+      }
     }
   }, []);
 
@@ -251,14 +406,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           console.error('Failed to sync Firebase user profile:', err);
           if (active) {
             const email = (fbUser.email || '').trim().toLowerCase();
+            const isBootstrap = Boolean(fbUser.emailVerified && email === BOOTSTRAP_ADMIN_EMAIL);
+            const fallbackAccess = isBootstrap ? buildSuperAdminAccess() : buildUserAccess();
             setProfile({
               uid: fbUser.uid,
               email,
               displayContact: email,
               displayName: fbUser.displayName || email.split('@')[0] || 'Member',
               photoURL: fbUser.photoURL || '',
-              role: fbUser.emailVerified && email === BOOTSTRAP_ADMIN_EMAIL ? 'admin' : 'user',
+              role: isBootstrap ? 'admin' : 'user',
               isActive: true,
+              rbacRoleId: fallbackAccess.roleId,
+              roleName: fallbackAccess.roleName,
+              isSuperAdmin: fallbackAccess.isSuperAdmin,
+              access: fallbackAccess,
             });
           }
         } finally {
@@ -310,13 +471,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           throw new Error(data.error || 'Could not create account.');
         }
 
+        const hydrated = hydrateProfileAccess(data.user);
         manualCredSessionRef.current = true;
         api.setAuthToken(data.token);
-        setProfile(data.user);
-        if (data.user.role === 'admin') {
+        api.setCurrentAccess(hydrated.access);
+        setProfile(hydrated);
+        if (hydrated.role === 'admin') {
           setAdminClaimed(true);
         }
-        return data.user;
+        return hydrated;
       } catch (err) {
         setAuthError(err instanceof Error ? err.message : 'Unable to create account right now.');
         return null;
@@ -354,10 +517,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           throw new Error(data.error || 'Invalid login credentials.');
         }
 
+        const hydrated = hydrateProfileAccess(data.user);
         manualCredSessionRef.current = true;
         api.setAuthToken(data.token);
-        setProfile(data.user);
-        return data.user;
+        api.setCurrentAccess(hydrated.access);
+        setProfile(hydrated);
+        return hydrated;
       } catch (err) {
         setAuthError(err instanceof Error ? err.message : 'Unable to login right now.');
         return null;
@@ -380,6 +545,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       manualCredSessionRef.current = false;
       setIsCloudConnected(Boolean(credential.user.emailVerified));
       const synced = await resolveAndSyncFirebaseUser(credential.user);
+      api.setCurrentAccess(synced.access);
       setProfile(synced);
       return synced;
     } catch (err: unknown) {
@@ -387,7 +553,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (code === 'auth/popup-closed-by-user') {
         setAuthError('Google login window was closed. Please try again.');
       } else if (code === 'auth/popup-blocked') {
-        setAuthError('Browser blocked the Google sign-in pop-up. Please allow pop-ups for this site and try again.');
+        setAuthError(
+          'Browser blocked the Google sign-in pop-up. Please allow pop-ups for this site and try again.'
+        );
       } else {
         setAuthError(
           err instanceof Error ? err.message : 'Unable to sign in with Google right now.'
@@ -413,6 +581,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       manualCredSessionRef.current = false;
       await firebaseSignOut(auth).catch(() => {});
       api.setAuthToken(null);
+      api.setCurrentAccess(buildUserAccess());
       setIsCloudConnected(false);
       setProfile(null);
     } finally {
@@ -450,7 +619,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const cleanPhoto = (input.photoURL || '').trim();
       if (cleanPhoto) {
         if (cleanPhoto.length > 500 || !/^https?:\/\/\S+$/i.test(cleanPhoto)) {
-          throw new Error('Profile photo URL must start with http:// or https:// and be under 500 characters.');
+          throw new Error(
+            'Profile photo URL must start with http:// or https:// and be under 500 characters.'
+          );
         }
       }
 
@@ -532,10 +703,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         throw new Error(data.error || 'Could not save profile changes.');
       }
 
-      const updated: AppUserProfile = {
+      const updated = hydrateProfileAccess({
         ...data.user,
         displayContact: formatUserContact(data.user.email, data.user.phone),
-      };
+      });
       setProfile(updated);
       return updated;
     },
@@ -546,13 +717,28 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setAuthError('');
   }, []);
 
-  const isAdmin = Boolean(profile?.role === 'admin');
+  const can = useCallback(
+    (module: RBACModule, action: RBACAction) => hasPermission(access, module, action),
+    [access]
+  );
+
+  const canAccessTab = useCallback(
+    (tabId: string) => canAccessAdminTab(access, tabId),
+    [access]
+  );
+
+  const isAdmin = Boolean(access.isStaff && access.status === 'active');
+  const isSuperAdmin = Boolean(access.isStaff && access.isSuperAdmin && access.status === 'active');
+
   const adminUser: AdminUser | null =
     isAdmin && profile
       ? {
           id: profile.uid,
           email: profile.displayContact || formatUserContact(profile.email, profile.phone),
-          role: 'admin',
+          role: access.roleId,
+          rbac_role_id: access.roleId,
+          role_name: access.roleName,
+          is_super_admin: access.isSuperAdmin,
           full_name: profile.displayName,
           is_active: profile.isActive,
           created_at: new Date().toISOString(),
@@ -564,8 +750,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       value={{
         profile,
         adminUser,
+        access,
         isSignedIn: Boolean(profile),
         isAdmin,
+        isSuperAdmin,
+        can,
+        canAccessTab,
+        refreshAccess,
         isCloudConnected,
         adminClaimed,
         authReady,

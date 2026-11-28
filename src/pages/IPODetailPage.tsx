@@ -1,6 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { IPO, InvestorLotCategory } from '../types/ipo';
 import { api, IPOApplication } from '../lib/api';
+import { trackVisitorEvent } from '../lib/analytics';
 import { useAuth, formatUserContact } from '../lib/auth';
 import { StatusIndicator } from '../components/StatusIndicator';
 import { GMPDisplay } from '../components/GMPDisplay';
@@ -11,6 +12,17 @@ import { AllotmentCheckerModal } from '../components/AllotmentCheckerModal';
 import { IPOProfitCalculator } from '../components/IPOProfitCalculator';
 import { useSitePageContent } from '../lib/siteContent';
 import { PageNoticeBanner, PageExtraSections } from '../components/PageCustomSections';
+import { Breadcrumbs } from '../components/Breadcrumbs';
+import { WatchlistButton } from '../components/WatchlistButton';
+import { SEOContentBlock } from '../components/SEOContentBlock';
+import {
+  usePageSEO,
+  buildBreadcrumbSchema,
+  buildIPOFinancialProductSchema,
+  buildIPOEventSchema,
+  buildFAQSchema,
+  FAQItem,
+} from '../lib/seo';
 import {
   formatINR,
   formatCrores,
@@ -83,6 +95,14 @@ export const IPODetailPage: React.FC<IPODetailPageProps> = ({
         setIpo(data || null);
 
         if (data) {
+          trackVisitorEvent({
+            event_type: 'ipo_view',
+            page_path: `/ipo/${data.slug}`,
+            page_title: data.company?.name || data.slug,
+            target_slug: data.slug,
+            action_label: `Viewed ${data.company?.name || data.slug}`,
+            metadata_summary: `${data.category} · ${data.exchange} · ${data.status}`,
+          });
           const all = await api.getAllIPOs();
           const rel = all.filter((i) => i.id !== data.id && i.category === data.category).slice(0, 3);
           setRelated(rel);
@@ -128,9 +148,108 @@ export const IPODetailPage: React.FC<IPODetailPageProps> = ({
     }
   }, [ipo, isSignedIn, onRequireLogin]);
 
+  const categoryHubPath = ipo?.category === 'SME' ? '/ipo/sme' : '/ipo/mainboard';
+  const categoryHubLabel = ipo?.category === 'SME' ? 'SME IPOs' : 'Mainboard IPOs';
+
+  const detailBreadcrumbs = useMemo(
+    () => [
+      { label: 'Home', path: '/' },
+      { label: categoryHubLabel, path: categoryHubPath },
+      { label: ipo?.company?.name || slug, path: `/ipo/${slug}` },
+    ],
+    [categoryHubLabel, categoryHubPath, ipo?.company?.name, slug]
+  );
+
+  const detailFaqs: FAQItem[] = useMemo(() => {
+    if (!ipo) return [];
+    const name = ipo.company?.name || ipo.slug;
+    const priceText =
+      ipo.price_band_min && ipo.price_band_max
+        ? `₹${ipo.price_band_min} to ₹${ipo.price_band_max} per equity share`
+        : ipo.issue_price
+        ? `₹${ipo.issue_price} per equity share`
+        : 'not yet announced by the issuer';
+    const minVal =
+      getEffectiveMinInvestment(ipo) ?? calculateMinApplication(ipo.price_band_max, ipo.lot_size);
+    const lotText = ipo.lot_size
+      ? `${ipo.lot_size} shares${minVal ? ` (minimum retail application of ₹${minVal.toLocaleString('en-IN')})` : ''}`
+      : 'to be announced in the official prospectus';
+
+    return [
+      {
+        question: `What are the ${name} IPO open, close, and listing dates?`,
+        answer: `${name} (${ipo.category} IPO on ${ipo.exchange}) bidding opens on ${formatIndianDate(ipo.open_date)} and closes on ${formatIndianDate(ipo.close_date)}. Basis of allotment is scheduled for ${formatIndianDate(ipo.allotment_date)}, with exchange listing expected on ${formatIndianDate(ipo.listing_date)}.`,
+      },
+      {
+        question: `What is the ${name} IPO price band and minimum lot size?`,
+        answer: `The ${name} IPO price band is ${priceText}, and the minimum market lot is ${lotText}. Retail and HNI investors can bid in multiples of the prescribed lot size via ASBA or UPI mandate.`,
+      },
+      {
+        question: `How can I check ${name} IPO allotment status?`,
+        answer: ipo.registrar_name
+          ? `Allotment for ${name} IPO is processed by ${ipo.registrar_name}. Once finalized on ${formatIndianDate(ipo.allotment_date)}, you can verify status using your PAN, application number, or DP/Client ID on the registrar portal or via the Allotment Checker on this page.`
+          : `Once the basis of allotment is finalized, investors can check ${name} IPO allotment status using their PAN or application number on the designated registrar portal, BSE, or NSE website.`,
+      },
+      {
+        question: `Is the ${name} IPO Unlisted Price an official exchange figure?`,
+        answer: `No. Indicative Unlisted Price figures shown on IPO Insiders reflect unofficial, unregulated off-market indications and are clearly separated from official NSE, BSE, SEBI, and registrar disclosures. Investors should consult the RHP/DRHP before making investment decisions.`,
+      },
+    ];
+  }, [ipo]);
+
+  const financialProductSchema = useMemo(
+    () => (ipo ? buildIPOFinancialProductSchema(ipo) : null),
+    [ipo]
+  );
+
+  const ipoEventSchema = useMemo(
+    () => (ipo ? buildIPOEventSchema(ipo) : null),
+    [ipo]
+  );
+
+  const structuredData = useMemo(() => {
+    if (!ipo || !financialProductSchema) return undefined;
+    const schemas: Record<string, unknown>[] = [
+      buildBreadcrumbSchema(detailBreadcrumbs),
+      financialProductSchema,
+    ];
+    if (ipoEventSchema) {
+      schemas.push(ipoEventSchema);
+    }
+    if (detailFaqs.length > 0) {
+      schemas.push(buildFAQSchema(detailFaqs));
+    }
+    return schemas;
+  }, [ipo, financialProductSchema, ipoEventSchema, detailBreadcrumbs, detailFaqs]);
+
+  usePageSEO({
+    title: ipo
+      ? `${ipo.company?.name || ipo.slug} IPO Date, Price Band, Lot Size, Subscription & Allotment`
+      : loading
+      ? 'Loading IPO Details'
+      : 'IPO Record Not Found',
+    description: ipo
+      ? `${ipo.company?.name || ipo.slug} (${ipo.category} IPO on ${ipo.exchange}): Open ${formatIndianDate(ipo.open_date)}, Close ${formatIndianDate(ipo.close_date)}, Price Band ${ipo.price_band_min && ipo.price_band_max ? `₹${ipo.price_band_min}-₹${ipo.price_band_max}` : 'TBA'}, Lot Size ${ipo.lot_size ? `${ipo.lot_size} shares` : 'TBA'}. Track live subscription, indicative unlisted price, and allotment status.`
+      : 'Track verified Indian Mainboard and SME IPO details, dates, price bands, live subscription status, and registrar allotment.',
+    path: `/ipo/${slug}`,
+    robots: !loading && !ipo ? 'noindex, follow' : undefined,
+    ogType: 'article',
+    keywords: ipo
+      ? [
+          `${ipo.company?.name || ipo.slug} IPO`,
+          `${ipo.company?.name || ipo.slug} IPO date`,
+          `${ipo.company?.name || ipo.slug} IPO price band`,
+          `${ipo.company?.name || ipo.slug} IPO subscription status`,
+          `${ipo.company?.name || ipo.slug} IPO allotment status`,
+          `${ipo.category} IPO India`,
+        ]
+      : undefined,
+    structuredData,
+  });
+
   if (loading) {
     return (
-      <div className="max-w-6xl mx-auto px-4 py-16 text-center text-[#6B7280] text-sm">
+      <div className="max-w-6xl mx-auto px-4 py-16 text-center text-[#78716C] text-sm">
         Loading IPO offering details...
       </div>
     );
@@ -139,15 +258,15 @@ export const IPODetailPage: React.FC<IPODetailPageProps> = ({
   if (!ipo) {
     return (
       <div className="max-w-6xl mx-auto px-4 py-16 text-center space-y-4">
-        <h2 className="text-xl font-semibold text-[#111827]">
+        <h1 className="text-xl font-display font-semibold text-[#1C1917]">
           {pageContent.custom_fields.not_found_title || 'IPO Record Not Found'}
-        </h2>
-        <p className="text-sm text-[#4B5563]">
+        </h1>
+        <p className="text-sm text-[#57534E]">
           The requested public issue slug &quot;{slug}&quot; does not exist in the database.
         </p>
         <button
           onClick={() => navigate('/')}
-          className="px-4 py-2 bg-[#111827] hover:bg-neutral-800 text-white rounded-lg text-sm font-medium transition-colors"
+          className="px-4 py-2 bg-[#14532D] hover:bg-[#0F3F22] text-white rounded-lg text-sm font-medium transition-colors"
         >
           Return to Dashboard
         </button>
@@ -211,20 +330,34 @@ export const IPODetailPage: React.FC<IPODetailPageProps> = ({
 
   return (
     <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8">
-      {/* Breadcrumb & Navigation */}
-      <div className="flex items-center justify-between">
-        <button
-          onClick={() => navigate('/ipo/ongoing')}
-          className="inline-flex items-center gap-1.5 text-sm text-[#4B5563] hover:text-[#111827] transition-colors font-medium"
-        >
-          <ArrowLeft className="w-4 h-4" />
-          <span>{pageContent.custom_fields.back_link_label || 'Back to Open Issues'}</span>
-        </button>
+      {/* Breadcrumb & Actions Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="space-y-1.5">
+          <Breadcrumbs items={detailBreadcrumbs} navigate={navigate} />
+          <a
+            href="/ipo/ongoing"
+            onClick={(e) => {
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+              e.preventDefault();
+              navigate('/ipo/ongoing');
+            }}
+            className="inline-flex items-center gap-1.5 text-xs text-[#57534E] hover:text-[#14532D] transition-colors font-medium"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span>{pageContent.custom_fields.back_link_label || 'Back to Open Issues'}</span>
+          </a>
+        </div>
 
         <div className="flex items-center gap-2">
+          <WatchlistButton
+            slug={ipo.slug}
+            companyName={ipo.company?.name || ipo.slug}
+            variant="button"
+          />
           <button
+            type="button"
             onClick={handleShare}
-            className="inline-flex items-center gap-1.5 text-sm text-[#4B5563] hover:text-[#111827] bg-white border border-[#E5E7EB] px-3.5 py-1.5 rounded-lg transition-colors font-medium"
+            className="inline-flex items-center gap-1.5 text-sm text-[#57534E] hover:text-[#1C1917] bg-white border border-[#DFD6C7] hover:bg-[#FAF4E8] px-3.5 py-2 rounded-lg transition-colors font-medium"
           >
             <Share2 className="w-4 h-4" />
             <span>{copied ? 'Copied' : 'Share'}</span>
@@ -238,22 +371,30 @@ export const IPODetailPage: React.FC<IPODetailPageProps> = ({
       />
 
       {/* Main Issue Header Card */}
-      <div className="bg-white border border-[#EAEAEA] rounded-xl p-6 space-y-5">
+      <div className="bg-white border border-[#E6DFD3] rounded-xl p-6 space-y-5">
         <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-6">
           <div className="space-y-3">
-            <div className="flex items-center gap-2 text-sm">
+            <div className="flex flex-wrap items-center gap-2 text-sm">
               <StatusIndicator
                 status={ipo.status}
                 announcementStatus={ipo.announcement_status}
                 category={ipo.category}
               />
-              <span className="text-[#D1D5DB]" aria-hidden="true">·</span>
-              <span className="text-[#4B5563]">{ipo.exchange}</span>
+              <span className="text-[#D6CEC0]" aria-hidden="true">·</span>
+              <span className="text-[#57534E] font-medium">{ipo.exchange}</span>
               {daysRem.days !== null && ipo.status === 'ongoing' && (
                 <>
-                  <span className="text-[#D1D5DB]" aria-hidden="true">·</span>
-                  <span className="text-[#16A34A] font-medium">
+                  <span className="text-[#D6CEC0]" aria-hidden="true">·</span>
+                  <span className="text-[#14532D] font-medium">
                     {daysRem.statusText}
+                  </span>
+                </>
+              )}
+              {(ipo.data_verified_at || ipo.updated_at) && (
+                <>
+                  <span className="text-[#D6CEC0]" aria-hidden="true">·</span>
+                  <span className="text-xs text-[#78716C] tabular-nums">
+                    Updated {formatIndianTimestamp(ipo.data_verified_at || ipo.updated_at)}
                   </span>
                 </>
               )}
@@ -418,51 +559,51 @@ export const IPODetailPage: React.FC<IPODetailPageProps> = ({
         {/* Left 2 Cols */}
         <div className="lg:col-span-2 space-y-6">
           {/* Issue Timetable & Important Dates */}
-          <div className="bg-white border border-[#EAEAEA] rounded-xl p-6 space-y-4">
-            <h2 className="text-lg font-semibold text-[#111827] flex items-center gap-2">
-              <Calendar className="w-4 h-4 text-[#111827]" />
+          <div className="bg-white border border-[#E6DFD3] rounded-xl p-6 space-y-4">
+            <h2 className="text-lg font-display font-semibold text-[#1C1917] flex items-center gap-2">
+              <Calendar className="w-4 h-4 text-[#14532D]" />
               <span>Issue Timetable</span>
             </h2>
 
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-sm">
-              <div className="p-3.5 bg-[#FAFAFA] rounded-lg border border-[#EAEAEA]">
-                <span className="text-[#4B5563] block text-xs">Bidding Opens</span>
-                <span className="font-medium tabular-nums text-[#111827] block mt-0.5">
+              <div className="p-3.5 bg-[#FAF8F4] rounded-lg border border-[#E6DFD3]">
+                <span className="text-[#57534E] block text-xs">Bidding Opens</span>
+                <span className="font-mono font-medium tabular-nums text-[#1C1917] block mt-0.5">
                   {formatIndianDate(ipo.open_date)}
                 </span>
               </div>
-              <div className="p-3.5 bg-[#FAFAFA] rounded-lg border border-[#EAEAEA]">
-                <span className="text-[#4B5563] block text-xs">Bidding Closes</span>
-                <span className="font-medium tabular-nums text-[#111827] block mt-0.5">
+              <div className="p-3.5 bg-[#FAF8F4] rounded-lg border border-[#E6DFD3]">
+                <span className="text-[#57534E] block text-xs">Bidding Closes</span>
+                <span className="font-mono font-medium tabular-nums text-[#1C1917] block mt-0.5">
                   {formatIndianDate(ipo.close_date)}
                 </span>
               </div>
-              <div className="p-3.5 bg-[#FAFAFA] rounded-lg border border-[#EAEAEA]">
-                <span className="text-[#4B5563] block text-xs">Basis of Allotment</span>
-                <span className="font-medium tabular-nums text-[#111827] block mt-0.5">
+              <div className="p-3.5 bg-[#FAF8F4] rounded-lg border border-[#E6DFD3]">
+                <span className="text-[#57534E] block text-xs">Basis of Allotment</span>
+                <span className="font-mono font-medium tabular-nums text-[#1C1917] block mt-0.5">
                   {formatIndianDate(ipo.allotment_date)}
                 </span>
               </div>
-              <div className="p-3.5 bg-[#FAFAFA] rounded-lg border border-[#EAEAEA]">
-                <span className="text-[#4B5563] block text-xs">Initiation of Refunds</span>
-                <span className="font-medium tabular-nums text-[#111827] block mt-0.5">
+              <div className="p-3.5 bg-[#FAF8F4] rounded-lg border border-[#E6DFD3]">
+                <span className="text-[#57534E] block text-xs">Initiation of Refunds</span>
+                <span className="font-mono font-medium tabular-nums text-[#1C1917] block mt-0.5">
                   {formatIndianDate(ipo.refund_date)}
                 </span>
               </div>
-              <div className="p-3.5 bg-[#FAFAFA] rounded-lg border border-[#EAEAEA]">
-                <span className="text-[#4B5563] block text-xs">Demat Credit</span>
-                <span className="font-medium tabular-nums text-[#111827] block mt-0.5">
+              <div className="p-3.5 bg-[#FAF8F4] rounded-lg border border-[#E6DFD3]">
+                <span className="text-[#57534E] block text-xs">Demat Credit</span>
+                <span className="font-mono font-medium tabular-nums text-[#1C1917] block mt-0.5">
                   {formatIndianDate(ipo.demat_credit_date)}
                 </span>
               </div>
-              <div className="p-3.5 bg-[#FAFAFA] rounded-lg border border-[#EAEAEA]">
-                <span className="text-[#4B5563] block text-xs">Exchange Listing</span>
-                <span className="font-medium tabular-nums text-[#111827] block mt-0.5">
+              <div className="p-3.5 bg-[#FAF8F4] rounded-lg border border-[#E6DFD3]">
+                <span className="text-[#57534E] block text-xs">Exchange Listing</span>
+                <span className="font-mono font-medium tabular-nums text-[#1C1917] block mt-0.5">
                   {formatIndianDate(ipo.listing_date)}
                 </span>
               </div>
             </div>
-            <p className="text-xs text-[#4B5563]">
+            <p className="text-xs text-[#78716C]">
               Dates correspond to Indian Standard Time (IST) disclosures filed with SEBI and exchanges.
             </p>
           </div>
@@ -900,17 +1041,17 @@ export const IPODetailPage: React.FC<IPODetailPageProps> = ({
           )}
 
           {/* Registrar & Allotment Checker */}
-          <div className="bg-white border border-[#EAEAEA] rounded-xl p-5 space-y-3">
-            <h3 className="text-base font-semibold text-[#111827] border-b border-[#EAEAEA] pb-2">
+          <div className="bg-white border border-[#E6DFD3] rounded-xl p-5 space-y-3">
+            <h3 className="text-base font-display font-semibold text-[#1C1917] border-b border-[#EFE9DE] pb-2">
               Registrar &amp; Allotment
             </h3>
 
             {ipo.registrar_name && (
               <>
-                <p className="text-sm text-[#4B5563] leading-relaxed">
+                <p className="text-sm text-[#57534E] leading-relaxed">
                   Designated registrar responsible for share allotment processing and demat credit:
                 </p>
-                <div className="text-sm font-semibold text-[#111827]">
+                <div className="text-sm font-semibold text-[#1C1917]">
                   {ipo.registrar_name}
                 </div>
               </>
@@ -918,8 +1059,9 @@ export const IPODetailPage: React.FC<IPODetailPageProps> = ({
 
             <div className="space-y-2 pt-1">
               <button
+                type="button"
                 onClick={() => setAllotmentModalOpen(true)}
-                className="w-full py-2.5 px-3 bg-[#111827] hover:bg-neutral-800 text-white rounded-lg text-sm font-medium transition-colors flex items-center justify-center gap-1.5"
+                className="w-full py-2.5 px-3 bg-[#14532D] hover:bg-[#0F3F22] text-white rounded-lg text-sm font-medium transition-colors flex items-center justify-center gap-1.5"
               >
                 <CheckCircle2 className="w-4 h-4" />
                 <span>Check Allotment Status</span>
@@ -930,10 +1072,10 @@ export const IPODetailPage: React.FC<IPODetailPageProps> = ({
                   href={ipo.registrar_url}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="w-full py-2.5 px-3 bg-white hover:bg-[#FAFAFA] border border-[#E5E7EB] text-[#111827] rounded-lg text-sm font-medium transition-colors flex items-center justify-center gap-1"
+                  className="w-full py-2.5 px-3 bg-white hover:bg-[#FAF8F4] border border-[#DFD6C7] text-[#1C1917] rounded-lg text-sm font-medium transition-colors flex items-center justify-center gap-1"
                 >
                   <span>Open Registrar Site</span>
-                  <ExternalLink className="w-3.5 h-3.5 text-[#6B7280]" />
+                  <ExternalLink className="w-3.5 h-3.5 text-[#78716C]" />
                 </a>
               )}
             </div>
@@ -941,11 +1083,11 @@ export const IPODetailPage: React.FC<IPODetailPageProps> = ({
 
           {/* Official SEBI Filings Card — only displayed when Admin attaches RHP or DRHP links */}
           {(ipo.rhp_url || ipo.drhp_url) && (
-            <div className="bg-white border border-[#EAEAEA] rounded-xl p-5 space-y-3">
-              <h3 className="text-base font-semibold text-[#111827] border-b border-[#EAEAEA] pb-2">
+            <div className="bg-white border border-[#E6DFD3] rounded-xl p-5 space-y-3">
+              <h3 className="text-base font-display font-semibold text-[#1C1917] border-b border-[#EFE9DE] pb-2">
                 SEBI Offer Prospectus
               </h3>
-              <p className="text-sm text-[#4B5563] leading-relaxed">
+              <p className="text-sm text-[#57534E] leading-relaxed">
                 Review statutory disclosures, risk factors, promoter holdings, and financial statements:
               </p>
               <div className="space-y-2 pt-1">
@@ -954,13 +1096,13 @@ export const IPODetailPage: React.FC<IPODetailPageProps> = ({
                     href={ipo.rhp_url}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="w-full py-2.5 px-3 bg-[#FAFAFA] hover:bg-neutral-100 border border-[#EAEAEA] text-[#111827] rounded-lg text-sm font-medium transition-colors flex items-center justify-between"
+                    className="w-full py-2.5 px-3 bg-[#FAF8F4] hover:bg-[#F4EFE6] border border-[#E6DFD3] text-[#1C1917] rounded-lg text-sm font-medium transition-colors flex items-center justify-between"
                   >
                     <span className="flex items-center gap-1.5">
-                      <FileText className="w-4 h-4 text-[#111827]" />
+                      <FileText className="w-4 h-4 text-[#14532D]" />
                       <span>Red Herring Prospectus (RHP)</span>
                     </span>
-                    <ExternalLink className="w-3.5 h-3.5 text-[#6B7280]" />
+                    <ExternalLink className="w-3.5 h-3.5 text-[#78716C]" />
                   </a>
                 )}
                 {ipo.drhp_url && (
@@ -968,13 +1110,13 @@ export const IPODetailPage: React.FC<IPODetailPageProps> = ({
                     href={ipo.drhp_url}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="w-full py-2.5 px-3 bg-[#FAFAFA] hover:bg-neutral-100 border border-[#EAEAEA] text-[#111827] rounded-lg text-sm font-medium transition-colors flex items-center justify-between"
+                    className="w-full py-2.5 px-3 bg-[#FAF8F4] hover:bg-[#F4EFE6] border border-[#E6DFD3] text-[#1C1917] rounded-lg text-sm font-medium transition-colors flex items-center justify-between"
                   >
                     <span className="flex items-center gap-1.5">
-                      <FileText className="w-4 h-4 text-[#6B7280]" />
+                      <FileText className="w-4 h-4 text-[#78716C]" />
                       <span>Draft Prospectus (DRHP)</span>
                     </span>
-                    <ExternalLink className="w-3.5 h-3.5 text-[#6B7280]" />
+                    <ExternalLink className="w-3.5 h-3.5 text-[#78716C]" />
                   </a>
                 )}
               </div>
@@ -983,24 +1125,29 @@ export const IPODetailPage: React.FC<IPODetailPageProps> = ({
 
           {/* Related IPOs */}
           {related.length > 0 && (
-            <div className="bg-white border border-[#EAEAEA] rounded-xl p-5 space-y-3">
-              <h3 className="text-base font-semibold text-[#111827] border-b border-[#EAEAEA] pb-2">
+            <div className="bg-white border border-[#E6DFD3] rounded-xl p-5 space-y-3">
+              <h3 className="text-base font-display font-semibold text-[#1C1917] border-b border-[#EFE9DE] pb-2">
                 {pageContent.custom_fields.related_section_prefix || 'Other'} {ipo.category} IPOs
               </h3>
               <div className="space-y-2">
                 {related.map((rel) => (
-                  <button
+                  <a
                     key={rel.id}
-                    onClick={() => navigate(`/ipo/${rel.slug}`)}
-                    className="w-full text-left p-3 rounded-lg hover:bg-[#FAFAFA] transition-colors border border-[#EAEAEA] block group"
+                    href={`/ipo/${rel.slug}`}
+                    onClick={(e) => {
+                      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                      e.preventDefault();
+                      navigate(`/ipo/${rel.slug}`);
+                    }}
+                    className="w-full text-left p-3 rounded-lg hover:bg-[#FAF8F4] transition-colors border border-[#E6DFD3] hover:border-[#14532D]/40 block group"
                   >
-                    <div className="font-medium text-sm text-[#111827]">
+                    <div className="font-medium text-sm text-[#1C1917] group-hover:text-[#14532D] transition-colors">
                       {rel.company?.name || rel.slug}
                     </div>
-                    <div className="text-xs text-[#4B5563] tabular-nums mt-0.5">
+                    <div className="text-xs text-[#57534E] font-mono tabular-nums mt-0.5">
                       {rel.price_band_max ? `₹${rel.price_band_max}` : 'Price TBA'} · {rel.status}
                     </div>
-                  </button>
+                  </a>
                 ))}
               </div>
             </div>
@@ -1009,6 +1156,38 @@ export const IPODetailPage: React.FC<IPODetailPageProps> = ({
       </div>
 
       <PageExtraSections sections={pageContent.extra_sections} />
+
+      <SEOContentBlock
+        faqs={detailFaqs}
+        lastUpdatedText={
+          ipo.data_verified_at || ipo.updated_at
+            ? formatIndianTimestamp(ipo.data_verified_at || ipo.updated_at)
+            : undefined
+        }
+        relatedLinks={[
+          {
+            label: categoryHubLabel,
+            description: `Browse all ${ipo.category} public issues on NSE & BSE.`,
+            path: categoryHubPath,
+          },
+          {
+            label: 'IPO Allotment Status',
+            description: 'Verify allotment across Link Intime, KFinTech, Bigshare & Cameo.',
+            path: '/ipo/allotment',
+          },
+          {
+            label: 'Indicative Unlisted Price',
+            description: 'Track indicative off-market references with official disclaimers.',
+            path: '/ipo/unlisted-price',
+          },
+          {
+            label: 'IPO Calendar',
+            description: 'Follow upcoming open, close, allotment, and listing dates.',
+            path: '/calendar',
+          },
+        ]}
+        navigate={navigate}
+      />
 
       {/* Allotment Verification Modal */}
       <AllotmentCheckerModal
@@ -1113,6 +1292,13 @@ export const IPODetailPage: React.FC<IPODetailPageProps> = ({
                       pan,
                     });
                     setSubmittedApp(created);
+                    trackVisitorEvent({
+                      event_type: 'ipo_apply',
+                      page_path: `/ipo/${ipo.slug}`,
+                      target_slug: ipo.slug,
+                      action_label: `Submitted IPO Application for ${ipo.company?.name || ipo.slug}`,
+                      metadata_summary: `${investorCategory} · ${lots} lot(s)`,
+                    });
                     if (profile?.uid) {
                       const updated = await api.getUserIPOApplications(profile.uid, ipo.id);
                       setUserApplications(updated);

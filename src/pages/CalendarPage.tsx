@@ -1,16 +1,16 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { IPOCategory } from '../types/ipo';
 import { api } from '../lib/api';
 import { formatIndianDate } from '../lib/calculations';
 import { useSitePageContent } from '../lib/siteContent';
 import { PageNoticeBanner, PageExtraSections } from '../components/PageCustomSections';
+import { Breadcrumbs } from '../components/Breadcrumbs';
+import { SEOContentBlock } from '../components/SEOContentBlock';
+import { usePageSEO, buildBreadcrumbSchema, buildFAQSchema } from '../lib/seo';
 import {
   Calendar as CalendarIcon,
   ChevronLeft,
   ChevronRight,
-  Filter,
-  ExternalLink,
-  Layers,
 } from 'lucide-react';
 
 interface CalendarEventItem {
@@ -26,6 +26,19 @@ interface CalendarEventItem {
 interface CalendarPageProps {
   navigate: (route: string) => void;
 }
+
+const CALENDAR_FAQS = [
+  {
+    question: 'How does the Indian IPO T+3 timeline work?',
+    answer:
+      'Under SEBI’s mandatory T+3 framework, T is the IPO closing date. Basis of Allotment is finalized on T+1, refunds/UPI unblocks and Demat share credits occur on T+2, and shares list on NSE/BSE on T+3.',
+  },
+  {
+    question: 'Does the IPO Calendar cover both Mainboard and SME IPOs?',
+    answer:
+      'Yes. You can filter the calendar by Mainboard or SME and by specific milestones such as Issue Opens, Issue Closes, Basis of Allotment, Refund Initiation, Demat Credit, and Listing Date.',
+  },
+];
 
 export const CalendarPage: React.FC<CalendarPageProps> = ({ navigate }) => {
   const pageContent = useSitePageContent('calendar');
@@ -80,8 +93,39 @@ export const CalendarPage: React.FC<CalendarPageProps> = ({ navigate }) => {
     eventsByMonth[monthKey].push(e);
   });
 
+  const breadcrumbs = useMemo(
+    () => [
+      { label: 'Home', path: '/' },
+      { label: 'IPO Calendar', path: '/calendar' },
+    ],
+    []
+  );
+
+  usePageSEO({
+    title: 'IPO Calendar India – Open, Close, Allotment & Listing Dates',
+    description:
+      'Complete Indian IPO Calendar for Mainboard and SME issues on NSE and BSE. Track upcoming open dates, closing deadlines, basis of allotment, refund, demat credit, and listing dates.',
+    path: '/calendar',
+    keywords: [
+      'IPO Calendar',
+      'Indian IPO Calendar',
+      'IPO Dates India',
+      'IPO Listing Dates',
+      'IPO Allotment Dates',
+    ],
+    structuredData: [buildBreadcrumbSchema(breadcrumbs), buildFAQSchema(CALENDAR_FAQS)],
+  });
+
+  const handleLinkClick = (e: React.MouseEvent<HTMLAnchorElement>, path: string) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    e.preventDefault();
+    navigate(path);
+  };
+
   return (
-    <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-8">
+    <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-8 sm:py-10 space-y-8">
+      <Breadcrumbs items={breadcrumbs} navigate={navigate} />
+
       {/* Page Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-[#E6DFD3] pb-6">
         <div className="space-y-1">
@@ -162,8 +206,8 @@ export const CalendarPage: React.FC<CalendarPageProps> = ({ navigate }) => {
             <option value="Issue Opens">Issue Opens</option>
             <option value="Issue Closes">Issue Closes</option>
             <option value="Basis of Allotment">Basis of Allotment</option>
-            <option value="Initiation of Refunds">Initiation of Refunds</option>
-            <option value="Credit of Shares to Demat">Credit to Demat</option>
+            <option value="Refund Initiation">Refund Initiation</option>
+            <option value="Demat Credit">Demat Credit</option>
             <option value="Listing Date">Listing Date</option>
           </select>
         </div>
@@ -211,8 +255,17 @@ export const CalendarPage: React.FC<CalendarPageProps> = ({ navigate }) => {
                           <td className="py-3.5 px-4 font-mono tabular-nums text-xs sm:text-sm text-[#1C1917] whitespace-nowrap">
                             {formatIndianDate(evt.event_date)}
                           </td>
-                          <td className="py-3.5 px-3 font-medium text-[#1C1917] group-hover:text-[#14532D]">
-                            {evt.company_name}
+                          <td className="py-3.5 px-3 font-medium text-[#1C1917]">
+                            <a
+                              href={`/ipo/${evt.slug}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleLinkClick(e, `/ipo/${evt.slug}`);
+                              }}
+                              className="hover:text-[#14532D] transition-colors"
+                            >
+                              {evt.company_name}
+                            </a>
                           </td>
                           <td className="py-3.5 px-3 text-[#57534E]">
                             <span className={evt.category === 'SME' ? 'text-[#9A5B13] font-medium' : 'text-[#14532D] font-medium'}>
@@ -346,6 +399,33 @@ export const CalendarPage: React.FC<CalendarPageProps> = ({ navigate }) => {
       )}
 
       <PageExtraSections sections={pageContent.extra_sections} />
+
+      <SEOContentBlock
+        faqs={CALENDAR_FAQS}
+        relatedLinks={[
+          {
+            label: 'Open IPOs Today',
+            description: 'Live subscription status for currently active issues.',
+            path: '/ipo/ongoing',
+          },
+          {
+            label: 'Upcoming IPOs',
+            description: 'Full Mainboard & SME upcoming pipeline.',
+            path: '/ipo/upcoming',
+          },
+          {
+            label: 'IPO Allotment Status',
+            description: 'Verify allotment by PAN on official registrar portals.',
+            path: '/ipo/allotment',
+          },
+          {
+            label: 'Saved Watchlist',
+            description: 'Configure reminders for your saved IPOs.',
+            path: '/watchlist',
+          },
+        ]}
+        navigate={navigate}
+      />
     </div>
   );
 };

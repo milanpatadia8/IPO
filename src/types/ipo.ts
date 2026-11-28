@@ -71,7 +71,18 @@ export type SourceType =
   | 'community_estimate'
   | 'manual';
 
-export type AdminRole = 'admin' | 'editor' | 'reviewer' | 'user';
+export type AdminRole =
+  | 'super_admin'
+  | 'admin'
+  | 'ipo_manager'
+  | 'research_analyst'
+  | 'content_manager'
+  | 'marketing_manager'
+  | 'viewer'
+  | 'editor'
+  | 'reviewer'
+  | 'user'
+  | string;
 
 export interface Company {
   id: string;
@@ -240,6 +251,9 @@ export interface AdminUser {
   id: string;
   email: string;
   role: AdminRole;
+  rbac_role_id?: string;
+  role_name?: string;
+  is_super_admin?: boolean;
   full_name: string;
   is_active: boolean;
   created_at: string;
@@ -360,7 +374,28 @@ export type SitePageKey =
   | 'unlisted_price'
   | 'listed'
   | 'calendar'
-  | 'ipo_detail';
+  | 'ipo_detail'
+  | 'founders';
+
+export type FounderPhotoPosition = 'top' | 'upper' | 'center';
+
+export interface FounderProfile {
+  id: string;
+  name: string;
+  designation: string;
+  credentials?: string;
+  bio: string;
+  quote?: string;
+  photo_url?: string;
+  photo_caption?: string;
+  photo_position?: FounderPhotoPosition;
+  linkedin_url?: string;
+  email?: string;
+  sort_order: number;
+  visibility: 'public' | 'hidden';
+  created_at: string;
+  updated_at: string;
+}
 
 export interface SitePageContent {
   id: SitePageKey;
@@ -379,4 +414,96 @@ export interface SitePageContent {
   is_customized?: boolean;
   created_at: string;
   updated_at: string;
+}
+
+export type ArticleStatus = 'draft' | 'in_review' | 'published' | 'archived';
+export type ArticleApprovalStatus = 'pending' | 'approved' | 'rejected';
+
+export interface EditorialArticle {
+  id: string;
+  slug: string;
+  title: string;
+  category: 'ipo_review' | 'research' | 'market_update' | 'seo_guide';
+  summary: string;
+  content: string;
+  related_ipo_slug?: string;
+  seo_title?: string;
+  seo_description?: string;
+  seo_keywords?: string;
+  status: ArticleStatus;
+  approval_status: ArticleApprovalStatus;
+  author_id?: string;
+  author_name: string;
+  author_email?: string;
+  published_at?: string;
+  approved_by?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export type VisitorEventType =
+  | 'page_view'
+  | 'ipo_view'
+  | 'search'
+  | 'filter'
+  | 'allotment_check'
+  | 'watchlist_toggle'
+  | 'ipo_apply'
+  | 'calculator_use'
+  | 'auth_login'
+  | 'auth_signup'
+  | 'external_click'
+  | 'contact_submit';
+
+export type VisitorPlatform = 'web_desktop' | 'web_mobile' | 'web_tablet' | 'app_pwa';
+
+export type VisitorDeviceType = 'desktop' | 'mobile' | 'tablet';
+
+export type VisitorUserType = 'guest' | 'member' | 'staff';
+
+export interface VisitorEvent {
+  id: string;
+  visitor_id: string;
+  session_id: string;
+  event_type: VisitorEventType;
+  platform: VisitorPlatform;
+  device_type: VisitorDeviceType;
+  page_path: string;
+  page_title?: string;
+  action_label: string;
+  target_slug?: string;
+  metadata_summary?: string;
+  referrer?: string;
+  user_type: VisitorUserType;
+  user_id?: string;
+  actor_label?: string;
+  created_at: string;
+}
+
+export type AnalyticsTimeRange = '24h' | '7d' | '30d' | 'all';
+
+export interface VisitorAnalyticsSummary {
+  total_events: number;
+  total_page_views: number;
+  total_actions: number;
+  unique_visitors: number;
+  unique_sessions: number;
+  website_visits: number;
+  website_unique_visitors: number;
+  app_visits: number;
+  app_unique_visitors: number;
+  platform_breakdown: Record<VisitorPlatform, { events: number; page_views: number; unique_visitors: number }>;
+  user_type_breakdown: Record<VisitorUserType, { events: number; unique_visitors: number }>;
+  action_breakdown: Array<{ event_type: VisitorEventType; label: string; count: number }>;
+  top_pages: Array<{ page_path: string; page_title: string; views: number; unique_visitors: number }>;
+  top_ipos: Array<{ slug: string; label: string; views: number; unique_visitors: number }>;
+  daily_trend: Array<{
+    date: string;
+    label: string;
+    visits: number;
+    website_visits: number;
+    app_visits: number;
+    unique_visitors: number;
+    actions: number;
+  }>;
 }

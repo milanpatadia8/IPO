@@ -40,6 +40,7 @@ export const SITE_PAGE_KEYS: SitePageKey[] = [
   'listed',
   'calendar',
   'ipo_detail',
+  'founders',
 ];
 
 export const SITE_PAGE_SCHEMAS: Record<SitePageKey, SitePageEditorSchema> = {
@@ -324,6 +325,38 @@ export const SITE_PAGE_SCHEMAS: Record<SitePageKey, SitePageEditorSchema> = {
       },
     ],
   },
+  founders: {
+    page_key: 'founders',
+    page_label: 'Our Founders Section & Page',
+    route_path: '/founders',
+    description:
+      'Controls the editorial eyebrow, headline, institutional overview, manifesto statement, and placement of the Our Founders feature across Home, About, and /founders.',
+    showEyebrow: true,
+    eyebrowLabel: 'Editorial Kicker / Eyebrow',
+    titleLabel: 'Section Headline',
+    showSubtitle: true,
+    subtitleLabel: 'Editorial Introduction',
+    noticeBannerHelp:
+      'Optional governance or leadership note shown beneath the Our Founders header.',
+    customFields: [
+      {
+        key: 'closing_statement',
+        label: 'Closing Institutional Statement (Optional)',
+        placeholder: 'Built on primary-market discipline, verified filings, and long-term investor trust.',
+        multiline: true,
+      },
+      {
+        key: 'show_on_home',
+        label: 'Display on Home Page (true / false)',
+        placeholder: 'true',
+      },
+      {
+        key: 'show_on_about',
+        label: 'Display on About Page (true / false)',
+        placeholder: 'true',
+      },
+    ],
+  },
 };
 
 export const DEFAULT_SITE_PAGES: Record<SitePageKey, SitePageContent> = {
@@ -513,6 +546,28 @@ export const DEFAULT_SITE_PAGES: Record<SitePageKey, SitePageContent> = {
       apply_helper_note: 'Login required to submit an IPO application',
       related_section_prefix: 'Other',
       not_found_title: 'IPO Record Not Found',
+    },
+    extra_sections: [],
+    is_customized: false,
+    created_at: DEFAULT_TIMESTAMP,
+    updated_at: DEFAULT_TIMESTAMP,
+  },
+  founders: {
+    id: 'founders',
+    page_key: 'founders',
+    page_label: 'Our Founders Section & Page',
+    route_path: '/founders',
+    eyebrow: 'Leadership & Governance',
+    title: 'Our Founders',
+    subtitle:
+      'IPO Insiders was established with a singular institutional mandate: to bring clarity, source discipline, and timely primary-market intelligence to Indian investors navigating Mainboard and SME public issues.',
+    notice_banner_title: '',
+    notice_banner_body: '',
+    custom_fields: {
+      closing_statement:
+        'Every schedule, filing link, and market indicator on IPO Insiders is structured around transparent source attribution and respect for investor capital.',
+      show_on_home: 'true',
+      show_on_about: 'true',
     },
     extra_sections: [],
     is_customized: false,

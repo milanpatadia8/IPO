@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { Search } from 'lucide-react';
+import { Search, ArrowUpDown, Clock, ArrowRight } from 'lucide-react';
 import { IPO, IPOCategory } from '../types/ipo';
 import { api } from '../lib/api';
+import { trackVisitorEvent } from '../lib/analytics';
 import {
   formatCrores,
   calculateDaysRemaining,
@@ -12,6 +13,16 @@ import {
 } from '../lib/calculations';
 import { useSitePageContent } from '../lib/siteContent';
 import { PageNoticeBanner, PageExtraSections } from '../components/PageCustomSections';
+import { WatchlistButton } from '../components/WatchlistButton';
+import { SEOContentBlock } from '../components/SEOContentBlock';
+import {
+  usePageSEO,
+  buildOrganizationSchema,
+  buildWebSiteSchema,
+  buildCollectionSchema,
+  buildFAQSchema,
+  FAQItem,
+} from '../lib/seo';
 
 interface HomePageProps {
   navigate: (route: string) => void;
@@ -20,6 +31,29 @@ interface HomePageProps {
 }
 
 type StatusTab = 'ongoing' | 'upcoming' | 'closed' | 'listed' | 'all';
+
+const HOME_FAQS: FAQItem[] = [
+  {
+    question: 'How does IPO Insiders track live Indian IPO subscription status?',
+    answer:
+      'IPO Insiders compiles category-wise subscription multiples across QIB, NII (sHNI/bHNI), Retail, and Employee quotas from NSE and BSE primary-market disclosures during active bidding windows.',
+  },
+  {
+    question: 'What is the difference between Mainboard IPOs and SME IPOs?',
+    answer:
+      'Mainboard IPOs list on the primary NSE and BSE exchanges with retail lots around ₹13,000–₹15,000, while SME IPOs list on NSE Emerge or BSE SME with higher minimum investment ticket sizes and dedicated market makers.',
+  },
+  {
+    question: 'Are Indicative Unlisted Prices official exchange prices?',
+    answer:
+      'No. In compliance with SEBI guidelines, IPO Insiders clearly separates official NSE/BSE/SEBI prospectus disclosures from unofficial indicative unlisted market references. Actual listing prices are discovered strictly on NSE and BSE on listing day.',
+  },
+  {
+    question: 'How can I check my IPO allotment status using PAN?',
+    answer:
+      'Click "Check Allotment" or visit the IPO Allotment Status Hub to open the official registrar portal (MUFG Link Intime, KFinTech, Bigshare, or Maashitla) and verify your allotment with your 10-character PAN or Application Number.',
+  },
+];
 
 export const HomePage: React.FC<HomePageProps> = ({
   navigate,
@@ -31,6 +65,8 @@ export const HomePage: React.FC<HomePageProps> = ({
   const [loading, setLoading] = useState(true);
   const [statusTab, setStatusTab] = useState<StatusTab>('ongoing');
   const [categoryFilter, setCategoryFilter] = useState<IPOCategory | 'all'>('all');
+  const [exchangeFilter, setExchangeFilter] = useState<string>('all');
+  const [sortBy, setSortBy] = useState<'date_desc' | 'date_asc' | 'size_desc' | 'sub_desc'>('date_desc');
   const [searchQuery, setSearchQuery] = useState('');
 
   useEffect(() => {
@@ -48,6 +84,58 @@ export const HomePage: React.FC<HomePageProps> = ({
     loadData();
   }, []);
 
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (q.length < 2) return;
+    const timer = window.setTimeout(() => {
+      trackVisitorEvent({
+        event_type: 'search',
+        page_path: '/',
+        action_label: `Searched IPOs: "${q.slice(0, 80)}"`,
+        metadata_summary: `Tab: ${statusTab} · Board: ${categoryFilter}`,
+        dedupeWindowMs: 4000,
+      });
+    }, 1100);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery, statusTab, categoryFilter]);
+
+  usePageSEO({
+    title: 'IPO Insiders – Upcoming IPOs, Live Subscription Status, Calendar & Unlisted Price',
+    description:
+      'Track Indian Mainboard & SME IPOs on NSE and BSE — live QIB/NII/Retail subscription status, upcoming IPO calendar, indicative unlisted prices, and registrar allotment status.',
+    path: '/',
+    keywords: [
+      'Upcoming IPOs',
+      'IPO Calendar',
+      'Live IPO Subscription Status',
+      'IPO Unlisted Price',
+      'IPO Allotment Status',
+      'Mainboard IPOs',
+      'SME IPOs',
+      'Indian IPO Tracker',
+    ],
+    structuredData: [
+      buildOrganizationSchema(),
+      buildWebSiteSchema(),
+      buildCollectionSchema({
+        name: 'Indian Mainboard & SME IPO Directory',
+        description: 'Live, upcoming, closed, and listed Indian IPOs on NSE and BSE.',
+        path: '/',
+        ipos,
+      }),
+      buildFAQSchema(HOME_FAQS),
+    ],
+  });
+
+  const latestUpdate = useMemo(() => {
+    const timestamps = ipos
+      .map((i) => i.data_verified_at || i.updated_at)
+      .filter((t): t is string => Boolean(t))
+      .sort()
+      .reverse();
+    return timestamps[0] ? formatIndianDate(timestamps[0]) : undefined;
+  }, [ipos]);
+
   const counts = useMemo(() => {
     const byCategory = ipos.filter((i) =>
       categoryFilter === 'all' ? true : i.category === categoryFilter
@@ -62,9 +150,12 @@ export const HomePage: React.FC<HomePageProps> = ({
   }, [ipos, categoryFilter]);
 
   const filteredIPOs = useMemo(() => {
-    return ipos.filter((ipo) => {
+    const list = ipos.filter((ipo) => {
       if (categoryFilter !== 'all' && ipo.category !== categoryFilter) return false;
       if (statusTab !== 'all' && ipo.status !== statusTab) return false;
+      if (exchangeFilter !== 'all' && !ipo.exchange.toLowerCase().includes(exchangeFilter.toLowerCase())) {
+        return false;
+      }
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase();
         const matchName = (ipo.company?.name || '').toLowerCase().includes(q);
@@ -74,7 +165,28 @@ export const HomePage: React.FC<HomePageProps> = ({
       }
       return true;
     });
-  }, [ipos, categoryFilter, statusTab, searchQuery]);
+
+    list.sort((a, b) => {
+      if (sortBy === 'date_asc') {
+        return (
+          new Date(a.open_date || a.listing_date || a.created_at || 0).getTime() -
+          new Date(b.open_date || b.listing_date || b.created_at || 0).getTime()
+        );
+      }
+      if (sortBy === 'size_desc') {
+        return (b.issue_size || 0) - (a.issue_size || 0);
+      }
+      if (sortBy === 'sub_desc') {
+        return (b.latest_subscription?.total_multiple || 0) - (a.latest_subscription?.total_multiple || 0);
+      }
+      return (
+        new Date(b.open_date || b.listing_date || b.created_at || 0).getTime() -
+        new Date(a.open_date || a.listing_date || a.created_at || 0).getTime()
+      );
+    });
+
+    return list;
+  }, [ipos, categoryFilter, statusTab, exchangeFilter, sortBy, searchQuery]);
 
   const statusTabs: Array<{ id: StatusTab; label: string; count: number }> = [
     { id: 'ongoing', label: 'Open', count: counts.ongoing },
@@ -83,6 +195,12 @@ export const HomePage: React.FC<HomePageProps> = ({
     { id: 'listed', label: 'Listed', count: counts.listed },
     { id: 'all', label: 'All', count: counts.all },
   ];
+
+  const handleLinkClick = (e: React.MouseEvent<HTMLAnchorElement>, route: string) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    e.preventDefault();
+    navigate(route);
+  };
 
   return (
     <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 pt-8 pb-16 space-y-8">
@@ -196,6 +314,50 @@ export const HomePage: React.FC<HomePageProps> = ({
             </div>
           </button>
         </div>
+
+        {/* Direct Crawlable Quick-Access Hub Strip */}
+        <div className="mt-4 pt-4 border-t border-[#E6DFD3]/70 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 font-medium text-[#57534E]">
+            <a
+              href="/ipo/mainboard"
+              onClick={(e) => handleLinkClick(e, '/ipo/mainboard')}
+              className="hover:text-[#14532D] inline-flex items-center gap-1 transition-colors"
+            >
+              <span>Mainboard IPOs</span>
+              <ArrowRight className="w-3 h-3" />
+            </a>
+            <a
+              href="/ipo/sme"
+              onClick={(e) => handleLinkClick(e, '/ipo/sme')}
+              className="hover:text-[#14532D] inline-flex items-center gap-1 transition-colors"
+            >
+              <span>SME IPOs</span>
+              <ArrowRight className="w-3 h-3" />
+            </a>
+            <a
+              href="/calendar"
+              onClick={(e) => handleLinkClick(e, '/calendar')}
+              className="hover:text-[#14532D] inline-flex items-center gap-1 transition-colors"
+            >
+              <span>IPO Calendar</span>
+              <ArrowRight className="w-3 h-3" />
+            </a>
+            <a
+              href="/ipo/allotment"
+              onClick={(e) => handleLinkClick(e, '/ipo/allotment')}
+              className="hover:text-[#14532D] inline-flex items-center gap-1 transition-colors"
+            >
+              <span>Allotment Status</span>
+              <ArrowRight className="w-3 h-3" />
+            </a>
+          </div>
+          {latestUpdate && (
+            <span className="inline-flex items-center gap-1.5 text-[#78716C] tabular-nums">
+              <Clock className="w-3.5 h-3.5 text-[#9A5B13]" />
+              <span>Verified {latestUpdate}</span>
+            </span>
+          )}
+        </div>
       </section>
 
       <PageNoticeBanner
@@ -204,8 +366,8 @@ export const HomePage: React.FC<HomePageProps> = ({
       />
 
       {/* Main Unified IPO Board */}
-      <section className="space-y-4">
-        {/* Clean Toolbar: Status Tabs + Category Toggle + Search */}
+      <section aria-label="Indian IPO Live Directory" className="space-y-4">
+        {/* Clean Toolbar: Status Tabs + Category Toggle + Exchange + Sort + Search */}
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           {/* Status Segmented Tabs */}
           <div className="flex items-center gap-1 p-1 bg-[#EFE9DD] border border-[#E6DFD3] rounded-lg overflow-x-auto">
@@ -228,7 +390,7 @@ export const HomePage: React.FC<HomePageProps> = ({
             })}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
             {/* Category Filter */}
             <div className="flex items-center gap-1 p-1 bg-[#EFE9DD] border border-[#E6DFD3] rounded-lg">
               {(['all', 'Mainboard', 'SME'] as const).map((cat) => (
@@ -236,7 +398,7 @@ export const HomePage: React.FC<HomePageProps> = ({
                   key={cat}
                   type="button"
                   onClick={() => setCategoryFilter(cat)}
-                  className={`px-3 py-1.5 text-sm font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                  className={`px-2.5 py-1.5 text-xs sm:text-sm font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
                     categoryFilter === cat
                       ? 'bg-white text-[#1C1917] shadow-2xs'
                       : 'text-[#57534E] hover:text-[#1C1917]'
@@ -247,15 +409,42 @@ export const HomePage: React.FC<HomePageProps> = ({
               ))}
             </div>
 
+            <select
+              value={exchangeFilter}
+              onChange={(e) => setExchangeFilter(e.target.value)}
+              aria-label="Filter by stock exchange"
+              className="h-9.5 px-2.5 text-xs font-medium bg-white border border-[#DFD6C7] rounded-lg text-[#1C1917] focus:outline-none focus:border-[#14532D]"
+            >
+              <option value="all">All Exchanges</option>
+              <option value="NSE">NSE / Emerge</option>
+              <option value="BSE">BSE / SME</option>
+            </select>
+
+            <div className="inline-flex items-center gap-1 h-9.5 px-2.5 bg-white border border-[#DFD6C7] rounded-lg">
+              <ArrowUpDown className="w-3.5 h-3.5 text-[#78716C]" />
+              <select
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
+                aria-label="Sort IPO list"
+                className="text-xs font-medium bg-transparent text-[#1C1917] focus:outline-none"
+              >
+                <option value="date_desc">Latest Dates</option>
+                <option value="date_asc">Earliest Dates</option>
+                <option value="sub_desc">Highest Demand</option>
+                <option value="size_desc">Largest Size</option>
+              </select>
+            </div>
+
             {/* Inline Search */}
             <div className="relative flex-1 sm:flex-initial">
               <Search className="w-4 h-4 text-[#78716C] absolute left-3 top-2.5 pointer-events-none" />
               <input
                 type="text"
                 placeholder={pageContent.custom_fields.search_placeholder || 'Filter by company...'}
+                aria-label="Filter IPOs by company name"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full sm:w-56 h-9.5 pl-9 pr-3 text-sm bg-white border border-[#DFD6C7] focus:border-[#14532D] rounded-lg outline-none text-[#1C1917] placeholder:text-[#78716C] transition-colors"
+                className="w-full sm:w-48 h-9.5 pl-9 pr-3 text-sm bg-white border border-[#DFD6C7] focus:border-[#14532D] rounded-lg outline-none text-[#1C1917] placeholder:text-[#78716C] transition-colors"
               />
             </div>
           </div>
@@ -293,6 +482,7 @@ export const HomePage: React.FC<HomePageProps> = ({
                 onClick={() => {
                   setStatusTab('all');
                   setCategoryFilter('all');
+                  setExchangeFilter('all');
                   setSearchQuery('');
                 }}
                 className="px-4 py-2 text-sm font-medium bg-[#14532D] text-white rounded-lg hover:bg-[#0F3F22] transition-colors"
@@ -305,7 +495,10 @@ export const HomePage: React.FC<HomePageProps> = ({
               <table className="w-full text-left text-sm">
                 <thead className="bg-[#FAF6EE] border-b border-[#E6DFD3] text-[#57534E] text-xs font-semibold">
                   <tr>
-                    <th className="py-3.5 px-5">Company</th>
+                    <th className="py-3.5 pl-4 pr-1 w-9">
+                      <span className="sr-only">Watchlist</span>
+                    </th>
+                    <th className="py-3.5 px-3">Company</th>
                     <th className="py-3.5 px-3">Dates</th>
                     <th className="py-3.5 px-3 text-right">Price Band</th>
                     <th className="py-3.5 px-3 text-right">Min Investment</th>
@@ -313,7 +506,7 @@ export const HomePage: React.FC<HomePageProps> = ({
                     <th className="py-3.5 px-3 text-right">
                       {statusTab === 'listed' ? 'Listing Gain' : 'Subscription'}
                     </th>
-                    <th className="py-3.5 px-5 text-right">Action</th>
+                    <th className="py-3.5 px-4 text-right">Action</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#F2ECE1]">
@@ -325,13 +518,12 @@ export const HomePage: React.FC<HomePageProps> = ({
                       ipo.latest_gmp && basePrice
                         ? calculateIndicativeGainPercentage(basePrice, ipo.latest_gmp.gmp_amount)
                         : null;
-                    const listingGainPct =
-                      ipo.listing_result
-                        ? calculateListingGainPercentage(
-                            ipo.listing_result.issue_price,
-                            ipo.listing_result.listing_price
-                          )
-                        : null;
+                    const listingGainPct = ipo.listing_result
+                      ? calculateListingGainPercentage(
+                          ipo.listing_result.issue_price,
+                          ipo.listing_result.listing_price
+                        )
+                      : null;
 
                     return (
                       <tr
@@ -339,10 +531,20 @@ export const HomePage: React.FC<HomePageProps> = ({
                         onClick={() => navigate(`/ipo/${ipo.slug}`)}
                         className="hover:bg-[#FAF7F1] transition-colors cursor-pointer group"
                       >
-                        <td className="py-4 px-5">
-                          <div className="font-semibold text-sm sm:text-[15px] text-[#1C1917] group-hover:text-[#14532D] transition-colors">
+                        <td className="py-4 pl-4 pr-1 align-middle">
+                          <WatchlistButton slug={ipo.slug} companyName={ipo.company?.name} />
+                        </td>
+                        <td className="py-4 px-3">
+                          <a
+                            href={`/ipo/${ipo.slug}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleLinkClick(e, `/ipo/${ipo.slug}`);
+                            }}
+                            className="font-semibold text-sm sm:text-[15px] text-[#1C1917] group-hover:text-[#14532D] transition-colors block"
+                          >
                             {ipo.company?.name || ipo.slug}
-                          </div>
+                          </a>
                           <div className="text-xs text-[#57534E] flex flex-wrap items-center gap-1.5 mt-0.5">
                             <span
                               className={
@@ -450,7 +652,7 @@ export const HomePage: React.FC<HomePageProps> = ({
                           )}
                         </td>
 
-                        <td className="py-4 px-5 text-right whitespace-nowrap">
+                        <td className="py-4 px-4 text-right whitespace-nowrap">
                           {ipo.status === 'closed' || ipo.status === 'listed' ? (
                             <button
                               type="button"
@@ -463,16 +665,16 @@ export const HomePage: React.FC<HomePageProps> = ({
                               Allotment
                             </button>
                           ) : (
-                            <button
-                              type="button"
+                            <a
+                              href={`/ipo/${ipo.slug}`}
                               onClick={(e) => {
                                 e.stopPropagation();
-                                navigate(`/ipo/${ipo.slug}`);
+                                handleLinkClick(e, `/ipo/${ipo.slug}`);
                               }}
-                              className="px-3.5 py-1.5 text-sm font-medium bg-[#14532D] hover:bg-[#0F3F22] text-white rounded-lg transition-colors"
+                              className="inline-block px-3.5 py-1.5 text-sm font-medium bg-[#14532D] hover:bg-[#0F3F22] text-white rounded-lg transition-colors"
                             >
                               View
-                            </button>
+                            </a>
                           )}
                         </td>
                       </tr>
@@ -486,6 +688,13 @@ export const HomePage: React.FC<HomePageProps> = ({
       </section>
 
       <PageExtraSections sections={pageContent.extra_sections} />
+
+      {/* Frequently Asked Questions */}
+      <SEOContentBlock
+        faqs={HOME_FAQS}
+        navigate={navigate}
+        showMethodologyBar={false}
+      />
     </div>
   );
 };

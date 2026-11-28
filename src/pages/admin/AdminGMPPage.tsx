@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { IPO, IPOCategory, GMPSnapshot, AdminUser } from '../../types/ipo';
 import { api } from '../../lib/api';
+import { useAuth } from '../../lib/auth';
 import { formatIndianTimestamp, isObservationStale } from '../../lib/calculations';
 import { Plus, Trash2, CheckCircle, AlertCircle, X, ExternalLink, Search, RotateCcw } from 'lucide-react';
 
@@ -9,6 +10,9 @@ interface AdminGMPPageProps {
 }
 
 export const AdminGMPPage: React.FC<AdminGMPPageProps> = ({ adminUser }) => {
+  const { can } = useAuth();
+  const canCreate = can('ipo_analysis', 'create');
+  const canDelete = can('ipo_analysis', 'delete');
   const [ipos, setIPOs] = useState<IPO[]>([]);
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
@@ -175,16 +179,18 @@ export const AdminGMPPage: React.FC<AdminGMPPageProps> = ({ adminUser }) => {
           </p>
         </div>
 
-        <button
-          onClick={() => {
-            setObservedAt(new Date().toISOString().slice(0, 16));
-            setModalOpen(true);
-          }}
-          className="h-9 px-3.5 text-xs font-semibold text-white bg-slate-900 rounded-md hover:bg-slate-800 transition-colors flex items-center gap-1.5 self-start sm:self-auto shadow-xs"
-        >
-          <Plus className="w-4 h-4" />
-          <span>Add Unlisted Price Quote</span>
-        </button>
+        {canCreate && (
+          <button
+            onClick={() => {
+              setObservedAt(new Date().toISOString().slice(0, 16));
+              setModalOpen(true);
+            }}
+            className="h-9 px-3.5 text-xs font-semibold text-white bg-slate-900 rounded-md hover:bg-slate-800 transition-colors flex items-center gap-1.5 self-start sm:self-auto shadow-xs"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Add Unlisted Price Quote</span>
+          </button>
+        )}
       </div>
 
       {statusBanner && (
@@ -378,21 +384,25 @@ export const AdminGMPPage: React.FC<AdminGMPPageProps> = ({ adminUser }) => {
                         )}
                       </td>
                       <td className="py-3 px-4 text-right font-sans">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setDeleteTarget({
-                              id: snapshot.id,
-                              ipoName,
-                              amount: snapshot.gmp_amount,
-                            })
-                          }
-                          className="p-1.5 text-rose-600 hover:text-rose-900 rounded hover:bg-rose-50 transition-colors"
-                          title="Delete unlisted price observation"
-                          aria-label={`Delete unlisted price for ${ipoName}`}
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        {canDelete ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDeleteTarget({
+                                id: snapshot.id,
+                                ipoName,
+                                amount: snapshot.gmp_amount,
+                              })
+                            }
+                            className="p-1.5 text-rose-600 hover:text-rose-900 rounded hover:bg-rose-50 transition-colors"
+                            title="Delete unlisted price observation"
+                            aria-label={`Delete unlisted price for ${ipoName}`}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        ) : (
+                          <span className="text-[11px] text-slate-400">Read-only</span>
+                        )}
                       </td>
                     </tr>
                   );

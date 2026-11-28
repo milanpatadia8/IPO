@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { IPO, IPOCategory } from '../types/ipo';
 import { api } from '../lib/api';
 import { useAuth } from '../lib/auth';
@@ -13,6 +13,15 @@ import {
 } from '../lib/calculations';
 import { useSitePageContent } from '../lib/siteContent';
 import { PageNoticeBanner, PageExtraSections } from '../components/PageCustomSections';
+import { Breadcrumbs } from '../components/Breadcrumbs';
+import { WatchlistButton } from '../components/WatchlistButton';
+import { SEOContentBlock } from '../components/SEOContentBlock';
+import {
+  usePageSEO,
+  buildBreadcrumbSchema,
+  buildCollectionSchema,
+  buildFAQSchema,
+} from '../lib/seo';
 import { Search } from 'lucide-react';
 
 interface OngoingIPOsPageProps {
@@ -20,6 +29,19 @@ interface OngoingIPOsPageProps {
   searchParam?: string;
   onRequireLogin?: (reason?: string, onAfterLogin?: () => void) => void;
 }
+
+const ONGOING_FAQS = [
+  {
+    question: 'What are the bidding hours for open Indian IPOs?',
+    answer:
+      'NSE and BSE accept IPO bids from 10:00 AM to 5:00 PM IST on trading days during the issue window. On the final closing day, UPI mandate approvals generally remain open until 5:00 PM IST, though brokers may set slightly earlier cut-offs.',
+  },
+  {
+    question: 'How should retail investors read live IPO subscription multiples?',
+    answer:
+      'A subscription multiple above 1.00x means total shares bid exceed shares offered in that quota. In heavily oversubscribed Retail categories, allotment is decided by a computerized lottery granting one lot per selected applicant.',
+  },
+];
 
 export const OngoingIPOsPage: React.FC<OngoingIPOsPageProps> = ({
   navigate,
@@ -49,6 +71,38 @@ export const OngoingIPOsPage: React.FC<OngoingIPOsPageProps> = ({
     loadOngoing();
   }, []);
 
+  const breadcrumbs = useMemo(
+    () => [
+      { label: 'Home', path: '/' },
+      { label: 'Open IPOs & Live Subscription', path: '/ipo/ongoing' },
+    ],
+    []
+  );
+
+  usePageSEO({
+    title: 'Open IPOs Today & Live IPO Subscription Status India',
+    description:
+      'Live Indian IPO bidding board for open Mainboard and SME issues on NSE and BSE. Track real-time QIB, NII, Retail subscription multiples, closing countdowns, and indicative unlisted prices.',
+    path: '/ipo/ongoing',
+    keywords: [
+      'Open IPOs Today',
+      'Live IPO Subscription Status',
+      'Current IPOs in India',
+      'Mainboard IPO Subscription',
+      'SME IPO Subscription',
+    ],
+    structuredData: [
+      buildBreadcrumbSchema(breadcrumbs),
+      buildCollectionSchema({
+        name: 'Currently Open IPOs in India',
+        description: 'Live Mainboard and SME IPOs open for bidding on NSE and BSE.',
+        path: '/ipo/ongoing',
+        ipos,
+      }),
+      buildFAQSchema(ONGOING_FAQS),
+    ],
+  });
+
   const filtered = ipos.filter((ipo) => {
     if (categoryFilter !== 'all' && ipo.category !== categoryFilter) return false;
     if (gmpOnly && !ipo.latest_gmp) return false;
@@ -65,8 +119,16 @@ export const OngoingIPOsPage: React.FC<OngoingIPOsPageProps> = ({
   const activeBidding = filtered.filter((i) => i.status === 'ongoing');
   const recentlyClosed = filtered.filter((i) => i.status === 'closed');
 
+  const handleLinkClick = (e: React.MouseEvent<HTMLAnchorElement>, path: string) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    e.preventDefault();
+    navigate(path);
+  };
+
   return (
-    <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-8">
+    <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-8 sm:py-10 space-y-8">
+      <Breadcrumbs items={breadcrumbs} navigate={navigate} />
+
       {/* Page Header */}
       <div className="space-y-2 border-b border-[#E6DFD3] pb-6">
         {pageContent.eyebrow && (
@@ -186,11 +248,14 @@ export const OngoingIPOsPage: React.FC<OngoingIPOsPageProps> = ({
                           </>
                         )}
                       </div>
-                      <h3
-                        onClick={() => navigate(`/ipo/${ipo.slug}`)}
-                        className="text-lg font-display font-semibold text-[#1C1917] hover:text-[#14532D] cursor-pointer transition-colors"
-                      >
-                        {ipo.company?.name || ipo.slug}
+                      <h3 className="text-lg font-display font-semibold text-[#1C1917]">
+                        <a
+                          href={`/ipo/${ipo.slug}`}
+                          onClick={(e) => handleLinkClick(e, `/ipo/${ipo.slug}`)}
+                          className="hover:text-[#14532D] transition-colors"
+                        >
+                          {ipo.company?.name || ipo.slug}
+                        </a>
                       </h3>
                       {ipo.company?.description && (
                         <p className="text-sm text-[#57534E] line-clamp-1 max-w-2xl">
@@ -200,13 +265,14 @@ export const OngoingIPOsPage: React.FC<OngoingIPOsPageProps> = ({
                     </div>
 
                     <div className="flex items-center gap-2 self-start lg:self-center shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => navigate(`/ipo/${ipo.slug}`)}
+                      <WatchlistButton slug={ipo.slug} companyName={ipo.company?.name} variant="button" />
+                      <a
+                        href={`/ipo/${ipo.slug}`}
+                        onClick={(e) => handleLinkClick(e, `/ipo/${ipo.slug}`)}
                         className="px-3.5 py-2 bg-[#FAF7F1] hover:bg-[#EFE9DD] text-[#1C1917] border border-[#DFD6C7] font-medium text-sm rounded-lg transition-colors whitespace-nowrap"
                       >
                         {pageContent.secondary_cta_label || 'View Details'}
-                      </button>
+                      </a>
                       <button
                         type="button"
                         onClick={() => {
@@ -335,6 +401,33 @@ export const OngoingIPOsPage: React.FC<OngoingIPOsPageProps> = ({
       )}
 
       <PageExtraSections sections={pageContent.extra_sections} />
+
+      <SEOContentBlock
+        faqs={ONGOING_FAQS}
+        relatedLinks={[
+          {
+            label: 'Upcoming IPOs',
+            description: 'Mainboard & SME pipeline with DRHP & confirmed open dates.',
+            path: '/ipo/upcoming',
+          },
+          {
+            label: 'Unlisted Price Tracker',
+            description: 'Indicative unlisted prices and pre-listing spreads.',
+            path: '/ipo/unlisted-price',
+          },
+          {
+            label: 'IPO Allotment Status',
+            description: 'Verify allotment by PAN on official registrar portals.',
+            path: '/ipo/allotment',
+          },
+          {
+            label: 'Saved Watchlist',
+            description: 'Track your shortlisted IPOs and milestone alerts.',
+            path: '/watchlist',
+          },
+        ]}
+        navigate={navigate}
+      />
     </div>
   );
 };

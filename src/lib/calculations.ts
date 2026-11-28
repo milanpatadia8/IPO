@@ -592,4 +592,286 @@ export function calculateIPOProfit(
   };
 }
 
+export interface MarketDemandContributor {
+  ipoId: string;
+  slug: string;
+  companyName: string;
+  category: IPO['category'];
+  status: IPOStatus;
+  totalMultiple: number;
+  qibMultiple: number;
+  niiMultiple: number;
+  retailMultiple: number;
+  issueSize?: number;
+  estimatedBidCr?: number;
+}
 
+export interface MarketSubscriptionDayPoint {
+  dateKey: string; // YYYY-MM-DD (IST)
+  label: string; // e.g. "24 Nov"
+  fullDate: string; // e.g. "24 Nov 2026"
+  totalDemand: number; // Cumulative total_multiple across active IPOs
+  avgDemand: number; // Average total_multiple across reporting active IPOs
+  qibDemand: number; // Cumulative qib_multiple
+  niiDemand: number; // Cumulative nii_multiple
+  retailDemand: number; // Cumulative retail_multiple
+  activeIpoCount: number; // Active IPOs in bidding window or with snapshot on this date
+  reportingIpoCount: number; // Active IPOs with recorded subscription demand on this date
+  estimatedBidValueCr: number; // Sum of (issue_size * total_multiple) in ₹ Cr
+  contributors: MarketDemandContributor[];
+}
+
+export interface MarketSubscriptionTrend30dResult {
+  points: MarketSubscriptionDayPoint[];
+  hasDemandData: boolean;
+  totalSnapshotsInWindow: number;
+  distinctActiveIposCount: number;
+  currentlyOngoingCount: number;
+  latestActiveDay: MarketSubscriptionDayPoint | null;
+  peakDay: MarketSubscriptionDayPoint | null;
+  avgDailyDemand: number;
+  topActiveContributors: MarketDemandContributor[];
+}
+
+function roundToTwo(val: number): number {
+  return Math.round((val + Number.EPSILON) * 100) / 100;
+}
+
+function formatCalendarKeyLabel(dateKey: string, includeYear: boolean): string {
+  const [y, m, d] = dateKey.split('-').map(Number);
+  if (!y || !m || !d) return dateKey;
+  const utcNoon = new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
+  return utcNoon.toLocaleDateString('en-IN', {
+    day: 'numeric',
+    month: 'short',
+    ...(includeYear ? { year: 'numeric' } : {}),
+    timeZone: 'UTC',
+  });
+}
+
+function resolveSnapshotISTDate(observedAt?: string): string | null {
+  if (!observedAt) return null;
+  const parsed = new Date(observedAt);
+  if (!Number.isNaN(parsed.getTime())) {
+    return getTodayISTDateString(parsed);
+  }
+  return normalizeDateOnly(observedAt);
+}
+
+/**
+ * Aggregates a rolling 30-day (IST) daily trend of total subscription demand across active IPOs
+ * using strictly real IPO and SubscriptionSnapshot records from the API data structures.
+ */
+export function buildMarketSubscriptionTrend30d(
+  ipos: IPO[],
+  options?: {
+    category?: 'all' | IPO['category'];
+    days?: number;
+    referenceDate?: Date;
+  }
+): MarketSubscriptionTrend30dResult {
+  const days = Math.max(7, Math.min(90, options?.days ?? 30));
+  const category = options?.category ?? 'all';
+  const referenceDate = options?.referenceDate ?? new Date();
+  const todayIST = getTodayISTDateString(referenceDate);
+
+  const [refYear, refMonth, refDay] = todayIST.split('-').map(Number);
+  const todayUtcMs = Date.UTC(refYear, refMonth - 1, refDay, 12, 0, 0);
+  const DAY_MS = 24 * 60 * 60 * 1000;
+
+  const dateKeys: string[] = [];
+  for (let i = days - 1; i >= 0; i--) {
+    const dt = new Date(todayUtcMs - i * DAY_MS);
+    const y = dt.getUTCFullYear();
+    const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(dt.getUTCDate()).padStart(2, '0');
+    dateKeys.push(`${y}-${m}-${d}`);
+  }
+
+  const windowStartKey = dateKeys[0];
+  const windowEndKey = dateKeys[dateKeys.length - 1];
+
+  const eligibleIPOs = ipos.filter((ipo) => {
+    if (ipo.status === 'postponed' || ipo.status === 'withdrawn') return false;
+    if (category !== 'all' && ipo.category !== category) return false;
+    return true;
+  });
+
+  const currentlyOngoingCount = eligibleIPOs.filter((i) => i.status === 'ongoing').length;
+
+  // Pre-process each IPO's non-rejected snapshots grouped by IST calendar date
+  const preparedIPOs = eligibleIPOs.map((ipo) => {
+    const rawSnapshots =
+      Array.isArray(ipo.subscription_history) && ipo.subscription_history.length > 0
+        ? ipo.subscription_history
+        : ipo.latest_subscription
+        ? [ipo.latest_subscription]
+        : [];
+
+    const validSnapshots = rawSnapshots
+      .filter((s) => s && s.verification_status !== 'rejected' && Number.isFinite(s.total_multiple))
+      .map((s) => ({
+        snapshot: s,
+        dateKey: resolveSnapshotISTDate(s.observed_at),
+        timeMs: new Date(s.observed_at).getTime() || 0,
+      }))
+      .filter((entry): entry is { snapshot: typeof rawSnapshots[number]; dateKey: string; timeMs: number } =>
+        Boolean(entry.dateKey)
+      )
+      .sort((a, b) => a.timeMs - b.timeMs);
+
+    const latestByDate = new Map<string, (typeof validSnapshots)[number]>();
+    for (const entry of validSnapshots) {
+      latestByDate.set(entry.dateKey, entry);
+    }
+
+    return {
+      ipo,
+      openDate: normalizeDateOnly(ipo.open_date),
+      closeDate: normalizeDateOnly(ipo.close_date),
+      validSnapshots,
+      latestByDate,
+    };
+  });
+
+  let totalSnapshotsInWindow = 0;
+  for (const item of preparedIPOs) {
+    for (const entry of item.validSnapshots) {
+      if (entry.dateKey >= windowStartKey && entry.dateKey <= windowEndKey) {
+        totalSnapshotsInWindow += 1;
+      }
+    }
+  }
+
+  const distinctActiveIds = new Set<string>();
+  const bestContributorByIpo = new Map<string, MarketDemandContributor>();
+
+  const points: MarketSubscriptionDayPoint[] = dateKeys.map((dateKey) => {
+    let activeIpoCount = 0;
+    let totalDemand = 0;
+    let qibDemand = 0;
+    let niiDemand = 0;
+    let retailDemand = 0;
+    let estimatedBidValueCr = 0;
+    const contributors: MarketDemandContributor[] = [];
+
+    for (const item of preparedIPOs) {
+      const { ipo, openDate, closeDate, validSnapshots, latestByDate } = item;
+      const exactEntry = latestByDate.get(dateKey);
+
+      const inBiddingWindow = Boolean(
+        openDate && dateKey >= openDate && (closeDate ? dateKey <= closeDate : dateKey <= todayIST && ipo.status === 'ongoing')
+      );
+      const isOngoingToday = ipo.status === 'ongoing' && dateKey === todayIST;
+
+      const isActiveOnDay = Boolean(exactEntry || inBiddingWindow || isOngoingToday);
+      if (!isActiveOnDay) continue;
+
+      activeIpoCount += 1;
+      distinctActiveIds.add(ipo.id);
+
+      // Determine effective snapshot for this date: exact date observation, or carry forward during open window
+      let chosen = exactEntry;
+      if (!chosen && (inBiddingWindow || isOngoingToday) && validSnapshots.length > 0) {
+        for (let idx = validSnapshots.length - 1; idx >= 0; idx--) {
+          const cand = validSnapshots[idx];
+          if (cand.dateKey <= dateKey) {
+            if (!openDate || cand.dateKey >= openDate || isOngoingToday) {
+              chosen = cand;
+              break;
+            }
+          }
+        }
+      }
+
+      if (!chosen) continue;
+
+      const snap = chosen.snapshot;
+      const tot = Math.max(0, Number(snap.total_multiple) || 0);
+      const qib = Math.max(0, Number(snap.qib_multiple) || 0);
+      const nii = Math.max(0, Number(snap.nii_multiple) || 0);
+      const ret = Math.max(0, Number(snap.retail_multiple) || 0);
+      const issueSize = typeof ipo.issue_size === 'number' && ipo.issue_size > 0 ? ipo.issue_size : undefined;
+      const estBidCr = issueSize ? roundToTwo(issueSize * tot) : undefined;
+
+      totalDemand += tot;
+      qibDemand += qib;
+      niiDemand += nii;
+      retailDemand += ret;
+      if (estBidCr) estimatedBidValueCr += estBidCr;
+
+      const contributor: MarketDemandContributor = {
+        ipoId: ipo.id,
+        slug: ipo.slug,
+        companyName: ipo.company?.name || ipo.slug,
+        category: ipo.category,
+        status: ipo.status,
+        totalMultiple: roundToTwo(tot),
+        qibMultiple: roundToTwo(qib),
+        niiMultiple: roundToTwo(nii),
+        retailMultiple: roundToTwo(ret),
+        issueSize,
+        estimatedBidCr: estBidCr,
+      };
+      contributors.push(contributor);
+
+      const prevBest = bestContributorByIpo.get(ipo.id);
+      if (!prevBest || contributor.totalMultiple >= prevBest.totalMultiple) {
+        bestContributorByIpo.set(ipo.id, contributor);
+      }
+    }
+
+    contributors.sort((a, b) => b.totalMultiple - a.totalMultiple);
+
+    const reportingIpoCount = contributors.length;
+    const roundedTotal = roundToTwo(totalDemand);
+    const avgDemand = reportingIpoCount > 0 ? roundToTwo(totalDemand / reportingIpoCount) : 0;
+
+    return {
+      dateKey,
+      label: formatCalendarKeyLabel(dateKey, false),
+      fullDate: formatCalendarKeyLabel(dateKey, true),
+      totalDemand: roundedTotal,
+      avgDemand,
+      qibDemand: roundToTwo(qibDemand),
+      niiDemand: roundToTwo(niiDemand),
+      retailDemand: roundToTwo(retailDemand),
+      activeIpoCount,
+      reportingIpoCount,
+      estimatedBidValueCr: roundToTwo(estimatedBidValueCr),
+      contributors,
+    };
+  });
+
+  const reportingDays = points.filter((p) => p.reportingIpoCount > 0);
+  const hasDemandData = reportingDays.length > 0;
+
+  let peakDay: MarketSubscriptionDayPoint | null = null;
+  for (const pt of reportingDays) {
+    if (!peakDay || pt.totalDemand > peakDay.totalDemand) {
+      peakDay = pt;
+    }
+  }
+
+  const latestActiveDay = reportingDays.length > 0 ? reportingDays[reportingDays.length - 1] : null;
+  const avgDailyDemand =
+    reportingDays.length > 0
+      ? roundToTwo(reportingDays.reduce((acc, p) => acc + p.totalDemand, 0) / reportingDays.length)
+      : 0;
+
+  const topActiveContributors = Array.from(bestContributorByIpo.values())
+    .sort((a, b) => b.totalMultiple - a.totalMultiple)
+    .slice(0, 5);
+
+  return {
+    points,
+    hasDemandData,
+    totalSnapshotsInWindow,
+    distinctActiveIposCount: distinctActiveIds.size,
+    currentlyOngoingCount,
+    latestActiveDay,
+    peakDay,
+    avgDailyDemand,
+    topActiveContributors,
+  };
+}

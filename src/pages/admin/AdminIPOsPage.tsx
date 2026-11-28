@@ -11,6 +11,7 @@ import {
   MinInvestmentMultiples,
 } from '../../types/ipo';
 import { api } from '../../lib/api';
+import { useAuth } from '../../lib/auth';
 import {
   formatIndianDate,
   formatCrores,
@@ -103,6 +104,10 @@ const normalizeUrl = (value: string): string => {
 };
 
 export const AdminIPOsPage: React.FC<AdminIPOsPageProps> = ({ adminUser }) => {
+  const { can } = useAuth();
+  const canCreate = can('ipo_management', 'create');
+  const canEdit = can('ipo_management', 'edit');
+  const canDelete = can('ipo_management', 'delete');
   const [ipos, setIPOs] = useState<IPO[]>([]);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
@@ -504,13 +509,15 @@ export const AdminIPOsPage: React.FC<AdminIPOsPageProps> = ({ adminUser }) => {
           </p>
         </div>
 
-        <button
-          onClick={openCreateModal}
-          className="h-9 px-3.5 text-xs font-semibold text-white bg-slate-900 rounded-md hover:bg-slate-800 transition-colors flex items-center gap-1.5 self-start sm:self-auto shadow-xs"
-        >
-          <Plus className="w-4 h-4" />
-          <span>Create New IPO</span>
-        </button>
+        {canCreate && (
+          <button
+            onClick={openCreateModal}
+            className="h-9 px-3.5 text-xs font-semibold text-white bg-slate-900 rounded-md hover:bg-slate-800 transition-colors flex items-center gap-1.5 self-start sm:self-auto shadow-xs"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Create New IPO</span>
+          </button>
+        )}
       </div>
 
       {statusBanner && (
@@ -686,7 +693,7 @@ export const AdminIPOsPage: React.FC<AdminIPOsPageProps> = ({ adminUser }) => {
                     {formatIndianDate(ipo.listing_date)}
                   </td>
                   <td className="py-3 px-4 text-right font-sans space-x-1.5 whitespace-nowrap">
-                    {ipo.status !== 'listed' && (
+                    {canEdit && ipo.status !== 'listed' && (
                       <button
                         onClick={() => openListingModal(ipo)}
                         className="px-2 py-1 text-[11px] font-medium text-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded border border-emerald-200"
@@ -695,22 +702,29 @@ export const AdminIPOsPage: React.FC<AdminIPOsPageProps> = ({ adminUser }) => {
                         Listing Result
                       </button>
                     )}
-                    <button
-                      type="button"
-                      onClick={() => openEditModal(ipo)}
-                      className="p-1.5 text-slate-600 hover:text-slate-900 rounded hover:bg-slate-100"
-                      title="Edit IPO"
-                    >
-                      <Edit2 className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setDeleteTarget({ id: ipo.id, name: ipo.company?.name || ipo.slug })}
-                      className="p-1.5 text-rose-600 hover:text-rose-900 rounded hover:bg-rose-50"
-                      title="Delete IPO"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    {canEdit && (
+                      <button
+                        type="button"
+                        onClick={() => openEditModal(ipo)}
+                        className="p-1.5 text-slate-600 hover:text-slate-900 rounded hover:bg-slate-100"
+                        title="Edit IPO"
+                      >
+                        <Edit2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    {canDelete && (
+                      <button
+                        type="button"
+                        onClick={() => setDeleteTarget({ id: ipo.id, name: ipo.company?.name || ipo.slug })}
+                        className="p-1.5 text-rose-600 hover:text-rose-900 rounded hover:bg-rose-50"
+                        title="Delete IPO"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    {!canEdit && !canDelete && (
+                      <span className="text-[11px] text-slate-400">Read-only</span>
+                    )}
                   </td>
                 </tr>
                 );

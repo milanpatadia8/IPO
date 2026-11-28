@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { IPO, IPOCategory } from '../types/ipo';
 import { api } from '../lib/api';
 import {
@@ -8,11 +8,33 @@ import {
 } from '../lib/calculations';
 import { useSitePageContent } from '../lib/siteContent';
 import { PageNoticeBanner, PageExtraSections } from '../components/PageCustomSections';
+import { Breadcrumbs } from '../components/Breadcrumbs';
+import { WatchlistButton } from '../components/WatchlistButton';
+import { SEOContentBlock } from '../components/SEOContentBlock';
+import {
+  usePageSEO,
+  buildBreadcrumbSchema,
+  buildCollectionSchema,
+  buildFAQSchema,
+} from '../lib/seo';
 import { Search } from 'lucide-react';
 
 interface UpcomingIPOsPageProps {
   navigate: (route: string) => void;
 }
+
+const UPCOMING_FAQS = [
+  {
+    question: 'What is the difference between DRHP Filed and Dates Confirmed?',
+    answer:
+      'A DRHP (Draft Red Herring Prospectus) filing indicates the company has applied to SEBI for review. Once SEBI issues observations and the company files its RHP (Red Herring Prospectus), exact open/close dates and price bands are confirmed.',
+  },
+  {
+    question: 'Can I save upcoming IPOs to get notified before bidding opens?',
+    answer:
+      'Yes. Click the bookmark icon next to any upcoming Mainboard or SME IPO to add it to your Watchlist and configure issue-open alerts.',
+  },
+];
 
 export const UpcomingIPOsPage: React.FC<UpcomingIPOsPageProps> = ({ navigate }) => {
   const pageContent = useSitePageContent('upcoming');
@@ -36,6 +58,38 @@ export const UpcomingIPOsPage: React.FC<UpcomingIPOsPageProps> = ({ navigate }) 
     loadUpcoming();
   }, []);
 
+  const breadcrumbs = useMemo(
+    () => [
+      { label: 'Home', path: '/' },
+      { label: 'Upcoming IPOs', path: '/ipo/upcoming' },
+    ],
+    []
+  );
+
+  usePageSEO({
+    title: 'Upcoming IPOs in India – Mainboard & SME Pipeline, Dates & Price Band',
+    description:
+      'Explore upcoming Mainboard and SME IPOs on NSE and BSE. Track confirmed open dates, price bands, estimated issue sizes, minimum investment, and SEBI DRHP filings.',
+    path: '/ipo/upcoming',
+    keywords: [
+      'Upcoming IPOs',
+      'Upcoming IPOs in India',
+      'Upcoming Mainboard IPOs',
+      'Upcoming SME IPOs',
+      'SEBI DRHP IPO Pipeline',
+    ],
+    structuredData: [
+      buildBreadcrumbSchema(breadcrumbs),
+      buildCollectionSchema({
+        name: 'Upcoming IPOs in India',
+        description: 'Mainboard and SME upcoming IPO pipeline on NSE and BSE.',
+        path: '/ipo/upcoming',
+        ipos,
+      }),
+      buildFAQSchema(UPCOMING_FAQS),
+    ],
+  });
+
   const filtered = ipos.filter((ipo) => {
     if (categoryFilter !== 'all' && ipo.category !== categoryFilter) return false;
     if (search.trim()) {
@@ -48,8 +102,16 @@ export const UpcomingIPOsPage: React.FC<UpcomingIPOsPageProps> = ({ navigate }) 
     return true;
   });
 
+  const handleLinkClick = (e: React.MouseEvent<HTMLAnchorElement>, path: string) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    e.preventDefault();
+    navigate(path);
+  };
+
   return (
-    <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-8">
+    <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-8 sm:py-10 space-y-8">
+      <Breadcrumbs items={breadcrumbs} navigate={navigate} />
+
       {/* Page Header */}
       <div className="space-y-2 border-b border-[#E6DFD3] pb-6">
         {pageContent.eyebrow && (
@@ -133,7 +195,10 @@ export const UpcomingIPOsPage: React.FC<UpcomingIPOsPageProps> = ({ navigate }) 
             <table className="w-full text-left text-sm">
               <thead className="bg-[#FAF6EE] border-b border-[#E6DFD3] text-[#57534E] font-semibold text-xs">
                 <tr>
-                  <th className="py-3.5 px-4">Company</th>
+                  <th className="py-3.5 pl-4 pr-1 w-9">
+                    <span className="sr-only">Save</span>
+                  </th>
+                  <th className="py-3.5 px-3">Company</th>
                   <th className="py-3.5 px-3">Expected Dates</th>
                   <th className="py-3.5 px-3 text-right">Price Band</th>
                   <th className="py-3.5 px-3 text-right">Min Investment</th>
@@ -152,10 +217,20 @@ export const UpcomingIPOsPage: React.FC<UpcomingIPOsPageProps> = ({ navigate }) 
                       onClick={() => navigate(`/ipo/${ipo.slug}`)}
                       className="hover:bg-[#FAF7F1] transition-colors cursor-pointer group"
                     >
-                      <td className="py-4 px-4">
-                        <div className="font-semibold text-[#1C1917] group-hover:text-[#14532D] transition-colors text-sm sm:text-[15px]">
+                      <td className="py-4 pl-4 pr-1 align-middle">
+                        <WatchlistButton slug={ipo.slug} companyName={ipo.company?.name} />
+                      </td>
+                      <td className="py-4 px-3">
+                        <a
+                          href={`/ipo/${ipo.slug}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleLinkClick(e, `/ipo/${ipo.slug}`);
+                          }}
+                          className="font-semibold text-[#1C1917] group-hover:text-[#14532D] transition-colors text-sm sm:text-[15px] block"
+                        >
                           {ipo.company?.name || ipo.slug}
-                        </div>
+                        </a>
                         <div className="text-xs text-[#57534E] flex flex-wrap items-center gap-1.5 mt-0.5">
                           <span
                             className={
@@ -249,6 +324,33 @@ export const UpcomingIPOsPage: React.FC<UpcomingIPOsPageProps> = ({ navigate }) 
       </div>
 
       <PageExtraSections sections={pageContent.extra_sections} />
+
+      <SEOContentBlock
+        faqs={UPCOMING_FAQS}
+        relatedLinks={[
+          {
+            label: 'Open IPOs Today',
+            description: 'Currently active bidding issues and live demand.',
+            path: '/ipo/ongoing',
+          },
+          {
+            label: 'IPO Calendar',
+            description: 'Chronological schedule of open, close & listing dates.',
+            path: '/calendar',
+          },
+          {
+            label: 'Mainboard IPOs',
+            description: 'Filter specifically for NSE & BSE Mainboard issues.',
+            path: '/ipo/mainboard',
+          },
+          {
+            label: 'SME IPOs',
+            description: 'Filter specifically for NSE Emerge & BSE SME issues.',
+            path: '/ipo/sme',
+          },
+        ]}
+        navigate={navigate}
+      />
     </div>
   );
 };

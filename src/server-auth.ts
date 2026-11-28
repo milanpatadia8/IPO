@@ -1,8 +1,8 @@
 // =====================================================================
-// Server-Side Authentication & Authorization Module: src/server-auth.ts
+// Server-Side Authentication & Role-Based Access Control (RBAC)
 // Uses Node crypto.scrypt password hashing, HMAC-SHA256 Bearer tokens,
-// automatic Admin recognition for primary & admin-authorized emails,
-// and Google Firebase ID token verification.
+// dynamic RBAC role & employee permission enforcement, automatic
+// Super Admin recognition for primary owner, and Firebase ID verification.
 // =====================================================================
 
 import crypto from 'node:crypto';
@@ -10,6 +10,24 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Request, Response, NextFunction } from 'express';
 import type { AuthorizedAdminEntry } from './types/ipo';
+import {
+  RBACModule,
+  RBACAction,
+  RBACRoleDefinition,
+  EmployeeAccount,
+  EmployeeStatus,
+  EffectiveAccess,
+  SUPER_ADMIN_ROLE_ID,
+  cloneDefaultRBACRoles,
+  getDefaultRoleById,
+  sanitizePermissionsMatrix,
+  toEmployeeKey,
+  slugifyRoleId,
+  buildUserAccess,
+  buildSuperAdminAccess,
+  buildRoleEffectiveAccess,
+  hasPermission,
+} from './lib/rbac';
 
 export const PRIMARY_ADMIN_EMAIL = 'milanpatadia8@gmail.com';
 const MOBILE_AUTH_DOMAIN = 'mobile.ipoinsiders.app';
@@ -44,10 +62,15 @@ export interface PublicUserDTO {
   role: 'user' | 'admin';
   isActive: boolean;
   createdAt: string;
+  rbacRoleId: string;
+  roleName: string;
+  isSuperAdmin: boolean;
+  access: EffectiveAccess;
 }
 
 export interface AuthenticatedRequest extends Request {
   authUser?: ServerUserRecord;
+  authAccess?: EffectiveAccess;
   authJti?: string;
 }
 
@@ -55,11 +78,41 @@ const usersById = new Map<string, ServerUserRecord>();
 const usersByEmail = new Map<string, ServerUserRecord>();
 const revokedJtis = new Set<string>();
 
-// Admin-authorized email allowlist (lowercase email -> metadata)
+// Admin-authorized email allowlist (legacy backwards-compatibility map)
 const authorizedAdminEmails = new Map<
   string,
   { email: string; addedBy: string; addedAt: string }
 >();
+
+// RBAC Role & Employee stores
+const rbacRolesById = new Map<string, RBACRoleDefinition>();
+const employeesByKey = new Map<string, EmployeeAccount>();
+
+function ensureDefaultRBACSeeded(): void {
+  if (rbacRolesById.size === 0) {
+    for (const role of cloneDefaultRBACRoles()) {
+      rbacRolesById.set(role.id, role);
+    }
+  }
+  const primaryKey = toEmployeeKey(PRIMARY_ADMIN_EMAIL);
+  if (!employeesByKey.has(primaryKey)) {
+    const now = '2026-01-01T00:00:00.000Z';
+    employeesByKey.set(primaryKey, {
+      id: primaryKey,
+      email: PRIMARY_ADMIN_EMAIL,
+      full_name: 'Primary Super Admin',
+      department: 'Executive & Governance',
+      role_id: SUPER_ADMIN_ROLE_ID,
+      status: 'active',
+      notes: 'Primary platform owner with permanent Super Admin access.',
+      added_by: 'System Owner',
+      created_at: now,
+      updated_at: now,
+    });
+  }
+}
+
+ensureDefaultRBACSeeded();
 
 interface FirebaseAppletConfig {
   apiKey: string;
@@ -93,7 +146,7 @@ function readFirebaseApiKey(): string | null {
 }
 
 function toAuthorizedAdminKey(email: string): string {
-  return email.trim().toLowerCase().replace(/[^a-z0-9]/g, '_');
+  return toEmployeeKey(email);
 }
 
 export function normalizeEmailStrict(raw: unknown): string {
@@ -188,9 +241,469 @@ export function isAdminAccountClaimed(): boolean {
 }
 
 export function isAuthorizedAdminEmail(email: string): boolean {
+  ensureDefaultRBACSeeded();
   const normalized = email.trim().toLowerCase();
-  return normalized === PRIMARY_ADMIN_EMAIL || authorizedAdminEmails.has(normalized);
+  if (normalized === PRIMARY_ADMIN_EMAIL) return true;
+  const emp = employeesByKey.get(toEmployeeKey(normalized));
+  if (emp) {
+    return emp.status === 'active';
+  }
+  return authorizedAdminEmails.has(normalized);
 }
+
+/**
+ * Dynamically resolves a user's live RBAC effective permissions on every request.
+ * Updating permissions on an RBAC role takes effect immediately for all assigned
+ * employees without touching their employee records or forcing re-login.
+ */
+export function resolveServerUserAccess(user: Pick<ServerUserRecord, 'email' | 'role' | 'isActive'>): EffectiveAccess {
+  ensureDefaultRBACSeeded();
+  const emailLower = (user.email || '').trim().toLowerCase();
+
+  if (emailLower === PRIMARY_ADMIN_EMAIL) {
+    return buildSuperAdminAccess();
+  }
+
+  if (!user.isActive) {
+    return {
+      ...buildUserAccess(),
+      status: 'inactive',
+    };
+  }
+
+  const emp = employeesByKey.get(toEmployeeKey(emailLower));
+  if (emp) {
+    if (emp.status !== 'active') {
+      const inactiveRole = rbacRolesById.get(emp.role_id) || getDefaultRoleById(emp.role_id);
+      return {
+        isStaff: false,
+        isSuperAdmin: false,
+        roleId: emp.role_id,
+        roleName: inactiveRole?.name || emp.role_id,
+        status: 'inactive',
+        permissions: buildUserAccess().permissions,
+      };
+    }
+    const roleDef = rbacRolesById.get(emp.role_id) || getDefaultRoleById(emp.role_id);
+    if (roleDef) {
+      return buildRoleEffectiveAccess(roleDef, 'active');
+    }
+    return buildUserAccess();
+  }
+
+  // Legacy backwards compatibility: pre-existing /authorized_admins or admin user records
+  // map to the non-Super Admin 'admin' role (cannot edit website pages or elevate to Super Admin).
+  if (user.role === 'admin' || authorizedAdminEmails.has(emailLower)) {
+    const adminRole = rbacRolesById.get('admin') || getDefaultRoleById('admin')!;
+    return buildRoleEffectiveAccess(adminRole, 'active');
+  }
+
+  return buildUserAccess();
+}
+
+// =====================================================================
+// RBAC Role Management (Super Admin Only for Mutations)
+// =====================================================================
+
+export function listServerRBACRoles(): RBACRoleDefinition[] {
+  ensureDefaultRBACSeeded();
+  return Array.from(rbacRolesById.values())
+    .map((r) => ({
+      ...r,
+      permissions: sanitizePermissionsMatrix(r.permissions),
+    }))
+    .sort((a, b) => {
+      if (a.id === SUPER_ADMIN_ROLE_ID) return -1;
+      if (b.id === SUPER_ADMIN_ROLE_ID) return 1;
+      if (a.is_system !== b.is_system) return a.is_system ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+}
+
+export function getServerRBACRole(roleId: string): RBACRoleDefinition | undefined {
+  ensureDefaultRBACSeeded();
+  const found = rbacRolesById.get(roleId);
+  if (!found) return undefined;
+  return {
+    ...found,
+    permissions: sanitizePermissionsMatrix(found.permissions),
+  };
+}
+
+export function createServerRBACRole(
+  input: {
+    id?: unknown;
+    name: unknown;
+    description?: unknown;
+    permissions: unknown;
+  },
+  actor: ServerUserRecord
+): RBACRoleDefinition {
+  ensureDefaultRBACSeeded();
+  const actorAccess = resolveServerUserAccess(actor);
+  if (!actorAccess.isSuperAdmin) {
+    throw new Error('Only Super Admin can create custom RBAC roles.');
+  }
+
+  const name = typeof input.name === 'string' ? input.name.trim().slice(0, 80) : '';
+  if (name.length < 2) {
+    throw new Error('Role name must be at least 2 characters.');
+  }
+  const description =
+    typeof input.description === 'string' ? input.description.trim().slice(0, 320) : '';
+
+  const requestedId =
+    typeof input.id === 'string' && input.id.trim().length > 0
+      ? slugifyRoleId(input.id)
+      : slugifyRoleId(name);
+
+  if (requestedId === SUPER_ADMIN_ROLE_ID || requestedId === 'user') {
+    throw new Error('This role identifier is reserved.');
+  }
+  if (rbacRolesById.has(requestedId)) {
+    throw new Error(`A role with ID "${requestedId}" already exists.`);
+  }
+
+  const now = new Date().toISOString();
+  const created: RBACRoleDefinition = {
+    id: requestedId,
+    name,
+    description,
+    is_system: false,
+    is_super_admin: false,
+    permissions: sanitizePermissionsMatrix(input.permissions),
+    created_at: now,
+    updated_at: now,
+  };
+  rbacRolesById.set(created.id, created);
+  return {
+    ...created,
+    permissions: sanitizePermissionsMatrix(created.permissions),
+  };
+}
+
+export function updateServerRBACRole(
+  roleId: string,
+  patch: {
+    name?: unknown;
+    description?: unknown;
+    permissions?: unknown;
+  },
+  actor: ServerUserRecord
+): RBACRoleDefinition {
+  ensureDefaultRBACSeeded();
+  const actorAccess = resolveServerUserAccess(actor);
+  if (!actorAccess.isSuperAdmin) {
+    throw new Error('Only Super Admin can modify role permissions.');
+  }
+
+  const existing = rbacRolesById.get(roleId);
+  if (!existing) {
+    throw new Error('RBAC role not found.');
+  }
+  if (existing.id === SUPER_ADMIN_ROLE_ID || existing.is_super_admin) {
+    throw new Error('Super Admin role permissions are locked to complete system access.');
+  }
+
+  const nextName =
+    patch.name !== undefined
+      ? typeof patch.name === 'string'
+        ? patch.name.trim().slice(0, 80)
+        : ''
+      : existing.name;
+  if (nextName.length < 2) {
+    throw new Error('Role name must be at least 2 characters.');
+  }
+
+  const nextDescription =
+    patch.description !== undefined
+      ? typeof patch.description === 'string'
+        ? patch.description.trim().slice(0, 320)
+        : ''
+      : existing.description;
+
+  const nextPermissions =
+    patch.permissions !== undefined
+      ? sanitizePermissionsMatrix(patch.permissions)
+      : sanitizePermissionsMatrix(existing.permissions);
+
+  const updated: RBACRoleDefinition = {
+    ...existing,
+    name: nextName,
+    description: nextDescription,
+    permissions: nextPermissions,
+    updated_at: new Date().toISOString(),
+  };
+
+  rbacRolesById.set(roleId, updated);
+  return {
+    ...updated,
+    permissions: sanitizePermissionsMatrix(updated.permissions),
+  };
+}
+
+export function deleteServerRBACRole(roleId: string, actor: ServerUserRecord): void {
+  ensureDefaultRBACSeeded();
+  const actorAccess = resolveServerUserAccess(actor);
+  if (!actorAccess.isSuperAdmin) {
+    throw new Error('Only Super Admin can delete custom roles.');
+  }
+
+  const existing = rbacRolesById.get(roleId);
+  if (!existing) {
+    throw new Error('RBAC role not found.');
+  }
+  if (existing.is_system || existing.id === SUPER_ADMIN_ROLE_ID) {
+    throw new Error('Built-in system roles cannot be deleted.');
+  }
+
+  const assignedCount = Array.from(employeesByKey.values()).filter(
+    (e) => e.role_id === roleId
+  ).length;
+  if (assignedCount > 0) {
+    throw new Error(
+      `Cannot delete role "${existing.name}" because ${assignedCount} employee(s) are currently assigned to it. Reassign them first.`
+    );
+  }
+
+  rbacRolesById.delete(roleId);
+}
+
+// =====================================================================
+// Employee Account Management (RBAC-Protected)
+// =====================================================================
+
+export function listServerEmployees(): EmployeeAccount[] {
+  ensureDefaultRBACSeeded();
+  return Array.from(employeesByKey.values())
+    .map((emp) => ({ ...emp }))
+    .sort((a, b) => {
+      if (a.email === PRIMARY_ADMIN_EMAIL) return -1;
+      if (b.email === PRIMARY_ADMIN_EMAIL) return 1;
+      if (a.status !== b.status) return a.status === 'active' ? -1 : 1;
+      return a.full_name.localeCompare(b.full_name);
+    });
+}
+
+export function createServerEmployee(
+  input: {
+    email: unknown;
+    full_name: unknown;
+    department?: unknown;
+    role_id: unknown;
+    status?: unknown;
+    notes?: unknown;
+  },
+  actor: ServerUserRecord
+): EmployeeAccount {
+  ensureDefaultRBACSeeded();
+  const actorAccess = resolveServerUserAccess(actor);
+  if (
+    !hasPermission(actorAccess, 'employees', 'create') &&
+    !hasPermission(actorAccess, 'employees', 'manage')
+  ) {
+    throw new Error('You do not have permission to create employee accounts.');
+  }
+
+  const email = normalizeEmailStrict(input.email);
+  const key = toEmployeeKey(email);
+  if (email === PRIMARY_ADMIN_EMAIL) {
+    throw new Error('Primary Super Admin account is already managed by the system.');
+  }
+  if (key === toEmployeeKey(actor.email)) {
+    throw new Error('You cannot modify your own employee privileges.');
+  }
+  if (employeesByKey.has(key)) {
+    throw new Error(`An employee account for ${email} already exists.`);
+  }
+
+  const fullName =
+    typeof input.full_name === 'string' ? input.full_name.trim().slice(0, 120) : '';
+  if (fullName.length < 2) {
+    throw new Error('Employee full name must be at least 2 characters.');
+  }
+
+  const roleId = typeof input.role_id === 'string' ? input.role_id.trim() : '';
+  const roleDef = rbacRolesById.get(roleId);
+  if (!roleDef) {
+    throw new Error('Selected role does not exist.');
+  }
+  if ((roleDef.id === SUPER_ADMIN_ROLE_ID || roleDef.is_super_admin) && !actorAccess.isSuperAdmin) {
+    throw new Error('Only Super Admin can assign Super Admin privileges.');
+  }
+
+  const status: EmployeeStatus = input.status === 'inactive' ? 'inactive' : 'active';
+  const department =
+    typeof input.department === 'string' ? input.department.trim().slice(0, 100) : '';
+  const notes = typeof input.notes === 'string' ? input.notes.trim().slice(0, 500) : '';
+  const now = new Date().toISOString();
+
+  const existingUser = usersByEmail.get(email);
+  const employee: EmployeeAccount = {
+    id: key,
+    email,
+    full_name: fullName,
+    department,
+    role_id: roleDef.id,
+    status,
+    notes,
+    added_by: actor.displayContact || actor.email,
+    uid: existingUser?.id,
+    created_at: now,
+    updated_at: now,
+  };
+
+  employeesByKey.set(key, employee);
+  if (existingUser) {
+    existingUser.role = status === 'active' ? 'admin' : 'user';
+  }
+  return { ...employee };
+}
+
+export function updateServerEmployee(
+  employeeId: string,
+  patch: {
+    full_name?: unknown;
+    department?: unknown;
+    role_id?: unknown;
+    status?: unknown;
+    notes?: unknown;
+  },
+  actor: ServerUserRecord
+): EmployeeAccount {
+  ensureDefaultRBACSeeded();
+  const actorAccess = resolveServerUserAccess(actor);
+  if (
+    !hasPermission(actorAccess, 'employees', 'edit') &&
+    !hasPermission(actorAccess, 'employees', 'manage')
+  ) {
+    throw new Error('You do not have permission to edit employee accounts.');
+  }
+
+  const existing = employeesByKey.get(employeeId);
+  if (!existing) {
+    throw new Error('Employee account not found.');
+  }
+  if (existing.email === PRIMARY_ADMIN_EMAIL) {
+    throw new Error('Primary Super Admin account cannot be modified or deactivated.');
+  }
+  // Prevent self-elevation or self-modification of employee permissions
+  if (existing.id === toEmployeeKey(actor.email)) {
+    throw new Error('You cannot modify or elevate your own employee permissions.');
+  }
+
+  const existingRole = rbacRolesById.get(existing.role_id);
+  const existingIsSuper =
+    existing.role_id === SUPER_ADMIN_ROLE_ID || existingRole?.is_super_admin === true;
+  if (existingIsSuper && !actorAccess.isSuperAdmin) {
+    throw new Error('Only Super Admin can modify another Super Admin account.');
+  }
+
+  let nextRoleId = existing.role_id;
+  if (patch.role_id !== undefined) {
+    const candidate = typeof patch.role_id === 'string' ? patch.role_id.trim() : '';
+    const targetRole = rbacRolesById.get(candidate);
+    if (!targetRole) {
+      throw new Error('Selected role does not exist.');
+    }
+    const targetIsSuper =
+      targetRole.id === SUPER_ADMIN_ROLE_ID || targetRole.is_super_admin === true;
+    if (targetIsSuper && !actorAccess.isSuperAdmin) {
+      throw new Error('Only Super Admin can assign Super Admin privileges.');
+    }
+    nextRoleId = targetRole.id;
+  }
+
+  const nextName =
+    patch.full_name !== undefined
+      ? typeof patch.full_name === 'string'
+        ? patch.full_name.trim().slice(0, 120)
+        : ''
+      : existing.full_name;
+  if (nextName.length < 2) {
+    throw new Error('Employee full name must be at least 2 characters.');
+  }
+
+  const nextStatus: EmployeeStatus =
+    patch.status === 'inactive'
+      ? 'inactive'
+      : patch.status === 'active'
+      ? 'active'
+      : existing.status;
+
+  const nextDepartment =
+    patch.department !== undefined
+      ? typeof patch.department === 'string'
+        ? patch.department.trim().slice(0, 100)
+        : ''
+      : existing.department || '';
+
+  const nextNotes =
+    patch.notes !== undefined
+      ? typeof patch.notes === 'string'
+        ? patch.notes.trim().slice(0, 500)
+        : ''
+      : existing.notes || '';
+
+  const updated: EmployeeAccount = {
+    ...existing,
+    full_name: nextName,
+    department: nextDepartment,
+    role_id: nextRoleId,
+    status: nextStatus,
+    notes: nextNotes,
+    updated_at: new Date().toISOString(),
+  };
+
+  employeesByKey.set(employeeId, updated);
+  const existingUser = usersByEmail.get(existing.email);
+  if (existingUser) {
+    existingUser.role = nextStatus === 'active' ? 'admin' : 'user';
+  }
+  return { ...updated };
+}
+
+export function deleteServerEmployee(employeeId: string, actor: ServerUserRecord): EmployeeAccount {
+  ensureDefaultRBACSeeded();
+  const actorAccess = resolveServerUserAccess(actor);
+  if (
+    !hasPermission(actorAccess, 'employees', 'delete') &&
+    !hasPermission(actorAccess, 'employees', 'manage')
+  ) {
+    throw new Error('You do not have permission to remove employee accounts.');
+  }
+
+  const existing = employeesByKey.get(employeeId);
+  if (!existing) {
+    throw new Error('Employee account not found.');
+  }
+  if (existing.email === PRIMARY_ADMIN_EMAIL) {
+    throw new Error('Primary Super Admin account cannot be deleted.');
+  }
+  if (existing.id === toEmployeeKey(actor.email)) {
+    throw new Error('You cannot delete your own employee account.');
+  }
+
+  const existingRole = rbacRolesById.get(existing.role_id);
+  if (
+    (existing.role_id === SUPER_ADMIN_ROLE_ID || existingRole?.is_super_admin) &&
+    !actorAccess.isSuperAdmin
+  ) {
+    throw new Error('Only Super Admin can remove a Super Admin account.');
+  }
+
+  employeesByKey.delete(employeeId);
+  authorizedAdminEmails.delete(existing.email);
+  const existingUser = usersByEmail.get(existing.email);
+  if (existingUser) {
+    existingUser.role = 'user';
+  }
+  return existing;
+}
+
+// =====================================================================
+// Legacy Authorized Admins Compatibility Layer
+// =====================================================================
 
 export function listAuthorizedAdminEmails(): AuthorizedAdminEntry[] {
   const primaryUser = usersByEmail.get(PRIMARY_ADMIN_EMAIL);
@@ -226,6 +739,11 @@ export function authorizeAdminEmail(
   rawEmail: unknown,
   actor: ServerUserRecord
 ): AuthorizedAdminEntry {
+  const actorAccess = resolveServerUserAccess(actor);
+  if (!actorAccess.isSuperAdmin) {
+    throw new Error('Only Super Admin can authorize admin emails.');
+  }
+
   const email = normalizeEmailStrict(rawEmail);
   if (email === PRIMARY_ADMIN_EMAIL) {
     throw new Error('This email already has Primary Admin access.');
@@ -237,6 +755,25 @@ export function authorizeAdminEmail(
       email,
       addedBy: actor.displayContact || actor.email,
       addedAt: now,
+    });
+  }
+
+  // Also ensure an active 'admin' employee record exists if not already present
+  const empKey = toEmployeeKey(email);
+  if (!employeesByKey.has(empKey)) {
+    const existingUser = usersByEmail.get(email);
+    employeesByKey.set(empKey, {
+      id: empKey,
+      email,
+      full_name: existingUser?.displayName || email.split('@')[0],
+      department: 'Administration',
+      role_id: 'admin',
+      status: 'active',
+      notes: 'Authorized via Legacy Admin Emails',
+      added_by: actor.displayContact || actor.email,
+      uid: existingUser?.id,
+      created_at: now,
+      updated_at: now,
     });
   }
 
@@ -258,6 +795,11 @@ export function authorizeAdminEmail(
 }
 
 export function revokeAdminEmail(rawEmail: unknown, actor: ServerUserRecord): void {
+  const actorAccess = resolveServerUserAccess(actor);
+  if (!actorAccess.isSuperAdmin) {
+    throw new Error('Only Super Admin can revoke admin emails.');
+  }
+
   const email = normalizeEmailStrict(rawEmail);
   if (email === PRIMARY_ADMIN_EMAIL) {
     throw new Error('Primary Admin access cannot be revoked.');
@@ -267,6 +809,7 @@ export function revokeAdminEmail(rawEmail: unknown, actor: ServerUserRecord): vo
   }
 
   authorizedAdminEmails.delete(email);
+  employeesByKey.delete(toEmployeeKey(email));
 
   const existingUser = usersByEmail.get(email);
   if (existingUser && existingUser.role === 'admin') {
@@ -275,6 +818,7 @@ export function revokeAdminEmail(rawEmail: unknown, actor: ServerUserRecord): vo
 }
 
 export function toPublicUserDTO(user: ServerUserRecord): PublicUserDTO {
+  const access = resolveServerUserAccess(user);
   return {
     uid: user.id,
     email: user.email,
@@ -282,9 +826,13 @@ export function toPublicUserDTO(user: ServerUserRecord): PublicUserDTO {
     displayContact: user.displayContact,
     displayName: user.displayName,
     photoURL: user.photoURL,
-    role: user.role,
-    isActive: user.isActive,
+    role: access.isStaff ? 'admin' : 'user',
+    isActive: user.isActive && access.status !== 'inactive',
     createdAt: user.createdAt,
+    rbacRoleId: access.roleId,
+    roleName: access.roleName,
+    isSuperAdmin: access.isSuperAdmin,
+    access,
   };
 }
 
@@ -432,7 +980,6 @@ export function loginWithPassword(input: {
 
   // Primary Admin automatic recognition on Login
   if (normalized.authEmail === PRIMARY_ADMIN_EMAIL) {
-    // 1. If ADMIN_PASSWORD env var is set, it always overrides any claimed fallback hash
     if (isEnvAdminPasswordConfigured()) {
       if (!verifyEnvAdminPassword(password)) {
         throw new Error('Invalid email/mobile number or password.');
@@ -458,7 +1005,6 @@ export function loginWithPassword(input: {
       return { user: adminRec, token: createSessionToken(adminRec) };
     }
 
-    // 2. First-run automatic Admin claim on Login when no password has been set yet
     const existingAdmin = usersByEmail.get(PRIMARY_ADMIN_EMAIL);
     if (!existingAdmin || !existingAdmin.passwordHash) {
       if (password.length < 6 || password.length > 128) {
@@ -504,10 +1050,9 @@ export function loginWithPassword(input: {
     throw new Error('This account has been deactivated.');
   }
 
-  // Sync role automatically if this email is authorized for Admin access
-  if (isAuthorizedAdminEmail(user.email)) {
-    user.role = 'admin';
-  }
+  // Sync role automatically from RBAC employee registry or legacy allowlist
+  const access = resolveServerUserAccess(user);
+  user.role = access.isStaff ? 'admin' : 'user';
 
   return { user, token: createSessionToken(user) };
 }
@@ -591,6 +1136,11 @@ export function setServerUserRole(
   newRole: 'admin' | 'user',
   actor: ServerUserRecord
 ): ServerUserRecord {
+  const actorAccess = resolveServerUserAccess(actor);
+  if (!actorAccess.isSuperAdmin) {
+    throw new Error('Only Super Admin can toggle legacy Admin access.');
+  }
+
   const target = usersById.get(targetUid);
   if (!target) {
     throw new Error('User not found.');
@@ -604,6 +1154,7 @@ export function setServerUserRole(
 
   target.role = newRole;
   const emailLower = target.email.toLowerCase();
+  const empKey = toEmployeeKey(emailLower);
   if (!emailLower.endsWith(`@${MOBILE_AUTH_DOMAIN}`)) {
     if (newRole === 'admin') {
       if (!authorizedAdminEmails.has(emailLower)) {
@@ -613,8 +1164,24 @@ export function setServerUserRole(
           addedAt: new Date().toISOString(),
         });
       }
+      if (!employeesByKey.has(empKey)) {
+        const now = new Date().toISOString();
+        employeesByKey.set(empKey, {
+          id: empKey,
+          email: emailLower,
+          full_name: target.displayName,
+          department: 'Administration',
+          role_id: 'admin',
+          status: 'active',
+          added_by: actor.displayContact || actor.email,
+          uid: target.id,
+          created_at: now,
+          updated_at: now,
+        });
+      }
     } else {
       authorizedAdminEmails.delete(emailLower);
+      employeesByKey.delete(empKey);
     }
   }
 
@@ -680,6 +1247,10 @@ export function updateServerUserProfile(
   return target;
 }
 
+// =====================================================================
+// Express Authorization Middlewares (Live RBAC Enforcement)
+// =====================================================================
+
 export function requireAuth(
   req: AuthenticatedRequest,
   res: Response,
@@ -694,25 +1265,34 @@ export function requireAuth(
 
   const verified = verifySessionToken(match[1].trim());
   if (!verified) {
-    res.status(401).json({ success: false, error: 'Your login session has expired. Please login again.' });
+    res.status(401).json({
+      success: false,
+      error: 'Your login session has expired. Please login again.',
+    });
     return;
   }
 
   req.authUser = verified.user;
+  req.authAccess = resolveServerUserAccess(verified.user);
   req.authJti = verified.jti;
   next();
 }
 
-export function requireAdmin(
+export function requireStaff(
   req: AuthenticatedRequest,
   res: Response,
   next: NextFunction
 ): void {
   requireAuth(req, res, () => {
-    if (req.authUser?.role !== 'admin') {
+    const access = req.authAccess || resolveServerUserAccess(req.authUser!);
+    req.authAccess = access;
+    if (!access.isStaff || access.status !== 'active') {
       res.status(403).json({
         success: false,
-        error: 'Admin authorization required. Only authorized administrators can perform this action.',
+        error:
+          access.status === 'inactive'
+            ? 'Your employee account has been deactivated. Contact your Super Admin.'
+            : 'Staff authorization required. Only active employees can access this resource.',
       });
       return;
     }
@@ -720,7 +1300,86 @@ export function requireAdmin(
   });
 }
 
-async function verifyFirebaseAdminIdToken(idToken: string): Promise<ServerUserRecord | null> {
+export function requireAdmin(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): void {
+  requireStaff(req, res, next);
+}
+
+export function requireSuperAdmin(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): void {
+  requireStaff(req, res, () => {
+    if (!req.authAccess?.isSuperAdmin) {
+      res.status(403).json({
+        success: false,
+        error: 'Super Admin authorization required for this action.',
+      });
+      return;
+    }
+    next();
+  });
+}
+
+export function requirePermission(module: RBACModule, action: RBACAction) {
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
+    requireStaff(req, res, () => {
+      const access = req.authAccess!;
+      if (!hasPermission(access, module, action)) {
+        res.status(403).json({
+          success: false,
+          error: `Access denied: your role (${access.roleName}) lacks "${action}" permission for ${module.replace(/_/g, ' ')}.`,
+        });
+        return;
+      }
+      next();
+    });
+  };
+}
+
+export function requireAnyPermission(checks: Array<[RBACModule, RBACAction]>) {
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
+    requireStaff(req, res, () => {
+      const access = req.authAccess!;
+      const allowed = checks.some(([mod, act]) => hasPermission(access, mod, act));
+      if (!allowed) {
+        res.status(403).json({
+          success: false,
+          error: `Access denied: your role (${access.roleName}) is not permitted to perform this operation.`,
+        });
+        return;
+      }
+      next();
+    });
+  };
+}
+
+function parseFirestorePermissionsField(
+  fields: Record<string, unknown> | undefined
+): Record<string, Record<string, boolean>> | null {
+  const permMap = (fields?.permissions as { mapValue?: { fields?: Record<string, unknown> } })
+    ?.mapValue?.fields;
+  if (!permMap) return null;
+  const out: Record<string, Record<string, boolean>> = {};
+  for (const [modKey, modVal] of Object.entries(permMap)) {
+    const actFields = (modVal as { mapValue?: { fields?: Record<string, unknown> } })?.mapValue
+      ?.fields;
+    if (!actFields) continue;
+    out[modKey] = {};
+    for (const [actKey, actVal] of Object.entries(actFields)) {
+      out[modKey][actKey] = (actVal as { booleanValue?: boolean })?.booleanValue === true;
+    }
+  }
+  return out;
+}
+
+async function verifyFirebaseStaffIdToken(
+  idToken: string
+): Promise<{ user: ServerUserRecord; access: EffectiveAccess } | null> {
   const fbCfg = readFirebaseConfig();
   if (!fbCfg?.apiKey) return null;
 
@@ -750,98 +1409,161 @@ async function verifyFirebaseAdminIdToken(idToken: string): Promise<ServerUserRe
   }
 
   const email = fbUser.email.trim().toLowerCase();
-  let isAllowedAdmin = isAuthorizedAdminEmail(email);
-
-  // Also verify Firestore /admins/{uid} and /authorized_admins/{emailKey} using the caller's verified token
-  if (!isAllowedAdmin && fbCfg.projectId) {
-    const dbId = fbCfg.firestoreDatabaseId || '(default)';
-    const baseDocs = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-      fbCfg.projectId
-    )}/databases/${encodeURIComponent(dbId)}/documents`;
-
-    const checkDocExists = async (docPath: string): Promise<boolean> => {
-      try {
-        const resp = await fetch(`${baseDocs}/${docPath}`, {
-          method: 'GET',
-          headers: { Authorization: `Bearer ${idToken}` },
-        });
-        return resp.ok;
-      } catch {
-        return false;
-      }
-    };
-
-    const emailKey = toAuthorizedAdminKey(email);
-    const [hasAdminDoc, hasAuthEmailDoc] = await Promise.all([
-      checkDocExists(`admins/${encodeURIComponent(fbUser.localId)}`),
-      checkDocExists(`authorized_admins/${encodeURIComponent(emailKey)}`),
-    ]);
-    isAllowedAdmin = hasAdminDoc || hasAuthEmailDoc;
-  }
-
-  if (!isAllowedAdmin) return null;
-
-  return {
+  const baseUser: ServerUserRecord = {
     id: fbUser.localId,
     email,
     displayContact: email,
-    displayName: (fbUser.displayName || email.split('@')[0] || 'Admin').slice(0, 120),
+    displayName: (fbUser.displayName || email.split('@')[0] || 'Staff').slice(0, 120),
     photoURL: (fbUser.photoUrl || '').slice(0, 500),
     role: 'admin',
     isActive: true,
     authProvider: 'google',
     createdAt: new Date().toISOString(),
   };
+
+  if (email === PRIMARY_ADMIN_EMAIL) {
+    return { user: baseUser, access: buildSuperAdminAccess() };
+  }
+
+  // Try Firestore /employees/{emailKey} -> /rbac_roles/{roleId}, fallback to legacy /admins & /authorized_admins
+  if (fbCfg.projectId) {
+    const dbId = fbCfg.firestoreDatabaseId || '(default)';
+    const baseDocs = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      fbCfg.projectId
+    )}/databases/${encodeURIComponent(dbId)}/documents`;
+
+    const fetchDoc = async (docPath: string): Promise<Record<string, unknown> | null> => {
+      try {
+        const resp = await fetch(`${baseDocs}/${docPath}`, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${idToken}` },
+        });
+        if (!resp.ok) return null;
+        return (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+      } catch {
+        return null;
+      }
+    };
+
+    const emailKey = toAuthorizedAdminKey(email);
+    const empDoc = await fetchDoc(`employees/${encodeURIComponent(emailKey)}`);
+    if (empDoc) {
+      const empFields = empDoc.fields as Record<string, { stringValue?: string }> | undefined;
+      const status = empFields?.status?.stringValue || 'inactive';
+      const roleId = empFields?.role_id?.stringValue || '';
+      if (status !== 'active') {
+        return null;
+      }
+      if (roleId === SUPER_ADMIN_ROLE_ID) {
+        return { user: baseUser, access: buildSuperAdminAccess() };
+      }
+      const roleDoc = roleId ? await fetchDoc(`rbac_roles/${encodeURIComponent(roleId)}`) : null;
+      if (roleDoc) {
+        const roleFields = roleDoc.fields as Record<string, unknown> | undefined;
+        const parsedPerms = parseFirestorePermissionsField(roleFields);
+        const roleName =
+          (roleFields?.name as { stringValue?: string })?.stringValue || roleId;
+        const isSuper =
+          (roleFields?.is_super_admin as { booleanValue?: boolean })?.booleanValue === true;
+        return {
+          user: baseUser,
+          access: buildRoleEffectiveAccess(
+            {
+              id: roleId,
+              name: roleName,
+              description: '',
+              is_system: false,
+              is_super_admin: isSuper,
+              permissions: sanitizePermissionsMatrix(parsedPerms),
+              created_at: '',
+              updated_at: '',
+            },
+            'active'
+          ),
+        };
+      }
+      const fallbackRole = getDefaultRoleById(roleId);
+      if (fallbackRole) {
+        return { user: baseUser, access: buildRoleEffectiveAccess(fallbackRole, 'active') };
+      }
+      return null;
+    }
+
+    const [adminDoc, authEmailDoc] = await Promise.all([
+      fetchDoc(`admins/${encodeURIComponent(fbUser.localId)}`),
+      fetchDoc(`authorized_admins/${encodeURIComponent(emailKey)}`),
+    ]);
+    if (adminDoc || authEmailDoc) {
+      const adminRole = getDefaultRoleById('admin')!;
+      return { user: baseUser, access: buildRoleEffectiveAccess(adminRole, 'active') };
+    }
+  }
+
+  // Fallback to in-memory server registry
+  const localAccess = resolveServerUserAccess(baseUser);
+  if (localAccess.isStaff) {
+    return { user: baseUser, access: localAccess };
+  }
+
+  return null;
 }
 
 /**
- * Accepts either a valid in-memory Express admin session token OR a live
- * verified Firebase Auth ID token belonging to an authorized Admin.
- * Ensures Admin proxy routes keep working across server restarts & cold starts.
+ * Accepts either a valid in-memory Express session token OR a live verified
+ * Firebase Auth ID token belonging to an active staff member with required permission.
  */
+export function requirePermissionFlexible(module: RBACModule, action: RBACAction) {
+  return async (req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> => {
+    const authHeader = req.headers.authorization || '';
+    const match = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!match) {
+      res.status(401).json({ success: false, error: 'Staff sign-in required.' });
+      return;
+    }
+
+    const token = match[1].trim();
+    const session = verifySessionToken(token);
+    if (session) {
+      const access = resolveServerUserAccess(session.user);
+      if (!access.isStaff || !hasPermission(access, module, action)) {
+        res.status(403).json({
+          success: false,
+          error: `Access denied: requires "${action}" permission on ${module.replace(/_/g, ' ')}.`,
+        });
+        return;
+      }
+      req.authUser = session.user;
+      req.authAccess = access;
+      req.authJti = session.jti;
+      next();
+      return;
+    }
+
+    try {
+      const verified = await verifyFirebaseStaffIdToken(token);
+      if (!verified || !hasPermission(verified.access, module, action)) {
+        res.status(403).json({
+          success: false,
+          error: `Access denied: your account lacks "${action}" permission on ${module.replace(/_/g, ' ')}.`,
+        });
+        return;
+      }
+      req.authUser = verified.user;
+      req.authAccess = verified.access;
+      next();
+    } catch {
+      res.status(401).json({
+        success: false,
+        error: 'Unable to verify staff session. Please refresh and try again.',
+      });
+    }
+  };
+}
+
 export async function requireAdminFlexible(
   req: AuthenticatedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> {
-  const authHeader = req.headers.authorization || '';
-  const match = authHeader.match(/^Bearer\s+(.+)$/i);
-  if (!match) {
-    res.status(401).json({ success: false, error: 'Admin sign-in required.' });
-    return;
-  }
-
-  const token = match[1].trim();
-  const session = verifySessionToken(token);
-  if (session) {
-    if (session.user.role !== 'admin') {
-      res.status(403).json({
-        success: false,
-        error: 'Admin authorization required.',
-      });
-      return;
-    }
-    req.authUser = session.user;
-    req.authJti = session.jti;
-    next();
-    return;
-  }
-
-  try {
-    const fbAdmin = await verifyFirebaseAdminIdToken(token);
-    if (!fbAdmin) {
-      res.status(403).json({
-        success: false,
-        error: 'Admin authorization required. Please sign in with an authorized Admin Google account.',
-      });
-      return;
-    }
-    req.authUser = fbAdmin;
-    next();
-  } catch {
-    res.status(401).json({
-      success: false,
-      error: 'Unable to verify Admin session. Please refresh and try again.',
-    });
-  }
+  return requirePermissionFlexible('ipo_management', 'view')(req, res, next);
 }

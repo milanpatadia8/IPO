@@ -1,6 +1,16 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { IPO, IPOCategory, IPOStatus, MarketSummary, SitePolicy, AuditLog, AdminUser } from '../../types/ipo';
+import {
+  IPO,
+  IPOCategory,
+  IPOStatus,
+  MarketSummary,
+  SitePolicy,
+  AuditLog,
+  AdminUser,
+  VisitorAnalyticsSummary,
+} from '../../types/ipo';
 import { api } from '../../lib/api';
+import { useAuth } from '../../lib/auth';
 import { formatIndianTimestamp, isObservationStale } from '../../lib/calculations';
 import {
   AlertTriangle,
@@ -8,6 +18,7 @@ import {
   CheckCircle2,
   Search,
   RotateCcw,
+  Activity,
 } from 'lucide-react';
 
 interface AdminOverviewPageProps {
@@ -16,10 +27,17 @@ interface AdminOverviewPageProps {
 }
 
 export const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({ adminUser: _adminUser, setAdminTab }) => {
+  const { can, canAccessTab, isSuperAdmin } = useAuth();
+  const canViewReports = can('reports', 'view');
+  const canManageIPOs = canAccessTab('ipos');
+  const canEditIPOs = can('ipo_management', 'edit');
+  const canViewAudit = canAccessTab('audit');
+
   const [summary, setSummary] = useState<MarketSummary | null>(null);
   const [ipos, setIPOs] = useState<IPO[]>([]);
   const [policies, setPolicies] = useState<SitePolicy[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [trafficSummary, setTrafficSummary] = useState<VisitorAnalyticsSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [boardFilter, setBoardFilter] = useState<'ALL' | IPOCategory>('ALL');
@@ -29,16 +47,22 @@ export const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({ adminUser:
     async function loadData() {
       setLoading(true);
       try {
-        const [sum, allIpos, sitePolicies, logs] = await Promise.all([
+        const [sum, allIpos, sitePolicies, logs, analyticsRes] = await Promise.all([
           api.getMarketSummary(),
           api.getAllIPOs(),
           api.getSitePolicies(),
-          api.adminGetAuditLogs(),
+          canViewReports ? api.adminGetAuditLogs().catch(() => []) : Promise.resolve([]),
+          canViewReports
+            ? api.adminGetVisitorAnalytics('30d').catch(() => null)
+            : Promise.resolve(null),
         ]);
         setSummary(sum);
         setIPOs(allIpos);
         setPolicies(sitePolicies);
         setAuditLogs(logs);
+        if (analyticsRes?.summary) {
+          setTrafficSummary(analyticsRes.summary);
+        }
       } catch (err) {
         console.error('Failed to load admin overview', err);
       } finally {
@@ -46,7 +70,7 @@ export const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({ adminUser:
       }
     }
     loadData();
-  }, []);
+  }, [canViewReports]);
 
   const filteredIPOs = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -206,6 +230,57 @@ export const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({ adminUser:
         </div>
       </div>
 
+      {/* Website & App Visitor Traffic Snapshot */}
+      {canViewReports && (
+        <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+                <Activity className="w-4 h-4 text-emerald-700" />
+                <span>Website &amp; App Visitor Traffic (Last 30 Days)</span>
+              </h2>
+              <p className="text-[11px] text-slate-500">
+                Live count of website and installed app visitors plus tracked user actions.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setAdminTab('analytics')}
+              className="text-xs text-emerald-800 hover:text-emerald-950 font-semibold shrink-0"
+            >
+              View Full Visitor Analytics →
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
+            <div className="p-3 bg-slate-50 rounded-md border border-slate-100">
+              <span className="text-[11px] text-slate-500 block">Unique Visitors</span>
+              <span className="text-lg font-bold font-mono tabular-nums text-slate-900">
+                {(trafficSummary?.unique_visitors ?? 0).toLocaleString('en-IN')}
+              </span>
+            </div>
+            <div className="p-3 bg-slate-50 rounded-md border border-slate-100">
+              <span className="text-[11px] text-slate-500 block">Website Visits</span>
+              <span className="text-lg font-bold font-mono tabular-nums text-emerald-800">
+                {(trafficSummary?.website_visits ?? 0).toLocaleString('en-IN')}
+              </span>
+            </div>
+            <div className="p-3 bg-slate-50 rounded-md border border-slate-100">
+              <span className="text-[11px] text-slate-500 block">App (PWA) Visits</span>
+              <span className="text-lg font-bold font-mono tabular-nums text-amber-700">
+                {(trafficSummary?.app_visits ?? 0).toLocaleString('en-IN')}
+              </span>
+            </div>
+            <div className="p-3 bg-slate-50 rounded-md border border-slate-100">
+              <span className="text-[11px] text-slate-500 block">Actions Logged</span>
+              <span className="text-lg font-bold font-mono tabular-nums text-slate-900">
+                {(trafficSummary?.total_actions ?? 0).toLocaleString('en-IN')}
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Data Health & Validation Warnings */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Missing or Inconsistent Data */}
@@ -215,12 +290,14 @@ export const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({ adminUser:
               <AlertTriangle className="w-4 h-4 text-amber-600" />
               <span>Incomplete IPO Profiles ({missingDataIPOs.length})</span>
             </h2>
-            <button
-              onClick={() => setAdminTab('ipos')}
-              className="text-xs text-slate-600 hover:text-slate-900 font-medium"
-            >
-              Manage IPOs →
-            </button>
+            {canManageIPOs && (
+              <button
+                onClick={() => setAdminTab('ipos')}
+                className="text-xs text-slate-600 hover:text-slate-900 font-medium"
+              >
+                Manage IPOs →
+              </button>
+            )}
           </div>
 
           {ipos.length === 0 ? (
@@ -251,12 +328,14 @@ export const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({ adminUser:
                         .join(', ')}
                     </span>
                   </div>
-                  <button
-                    onClick={() => setAdminTab('ipos')}
-                    className="text-xs text-slate-700 hover:text-slate-900 underline"
-                  >
-                    Edit
-                  </button>
+                  {canEditIPOs && (
+                    <button
+                      onClick={() => setAdminTab('ipos')}
+                      className="text-xs text-slate-700 hover:text-slate-900 underline"
+                    >
+                      Edit
+                    </button>
+                  )}
                 </div>
               ))}
             </div>
@@ -270,13 +349,17 @@ export const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({ adminUser:
               <FileText className="w-4 h-4 text-slate-700" />
               <span>Terms, Policies &amp; Disclaimers ({filteredPolicies.length})</span>
             </h2>
-            <button
-              type="button"
-              onClick={() => setAdminTab('policies')}
-              className="text-xs text-slate-600 hover:text-slate-900 font-medium"
-            >
-              Manage Policies →
-            </button>
+            {isSuperAdmin ? (
+              <button
+                type="button"
+                onClick={() => setAdminTab('policies')}
+                className="text-xs text-slate-600 hover:text-slate-900 font-medium"
+              >
+                Manage Policies →
+              </button>
+            ) : (
+              <span className="text-[11px] text-slate-400">Super Admin only</span>
+            )}
           </div>
 
           <div className="space-y-2 text-xs">
@@ -310,13 +393,15 @@ export const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({ adminUser:
                         .join(' · ')}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setAdminTab('policies')}
-                    className="text-xs text-slate-700 hover:text-slate-900 underline shrink-0"
-                  >
-                    Edit
-                  </button>
+                  {isSuperAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => setAdminTab('policies')}
+                      className="text-xs text-slate-700 hover:text-slate-900 underline shrink-0"
+                    >
+                      Edit
+                    </button>
+                  )}
                 </div>
               ))
             )}
@@ -325,17 +410,20 @@ export const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({ adminUser:
       </div>
 
       {/* Recent Administrative Actions */}
+      {canViewReports && (
       <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
         <div className="flex items-center justify-between">
           <h2 className="text-sm font-bold text-slate-900">
             Recent Audit Trail ({filteredAuditLogs.length})
           </h2>
-          <button
-            onClick={() => setAdminTab('audit')}
-            className="text-xs text-slate-600 hover:text-slate-900 font-medium"
-          >
-            Full Audit Log →
-          </button>
+          {canViewAudit && (
+            <button
+              onClick={() => setAdminTab('audit')}
+              className="text-xs text-slate-600 hover:text-slate-900 font-medium"
+            >
+              Full Audit Log →
+            </button>
+          )}
         </div>
 
         <div className="overflow-x-auto custom-scrollbar">
@@ -379,6 +467,7 @@ export const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({ adminUser:
           </table>
         </div>
       </div>
+      )}
     </div>
   );
 };

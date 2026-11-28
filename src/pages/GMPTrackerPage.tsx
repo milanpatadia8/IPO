@@ -1,35 +1,46 @@
-import React, { useState, useEffect } from 'react';
-import { IPO, IPOCategory } from '../types/ipo';
+import React, { useState, useEffect, useMemo } from 'react';
+import { IPO } from '../types/ipo';
 import { api } from '../lib/api';
-import { GMPDisplay } from '../components/GMPDisplay';
 import { GMPTrendChart } from '../components/GMPTrendChart';
 import { AllotmentCheckerModal } from '../components/AllotmentCheckerModal';
 import { IPOProfitCalculator } from '../components/IPOProfitCalculator';
 import {
-  formatINR,
   calculateIndicativeListingPrice,
   calculateIndicativeGainPercentage,
-  isObservationStale,
-  formatIndianTimestamp,
   formatIndianDate,
 } from '../lib/calculations';
 import { useSitePageContent } from '../lib/siteContent';
 import { PageExtraSections } from '../components/PageCustomSections';
+import { Breadcrumbs } from '../components/Breadcrumbs';
+import { WatchlistButton } from '../components/WatchlistButton';
+import { SEOContentBlock } from '../components/SEOContentBlock';
+import {
+  usePageSEO,
+  buildBreadcrumbSchema,
+  buildFAQSchema,
+} from '../lib/seo';
 import {
   AlertCircle,
-  Clock,
-  ExternalLink,
-  ChevronRight,
-  Info,
   Search,
-  Flame,
-  CheckCircle2,
   HelpCircle,
 } from 'lucide-react';
 
 interface GMPTrackerPageProps {
   navigate: (route: string) => void;
 }
+
+const UNLISTED_FAQS = [
+  {
+    question: 'What is IPO Unlisted Price and how is it calculated?',
+    answer:
+      'Indicative Unlisted Price combines an IPO’s upper price band with informal pre-listing market reference spreads to illustrate general market sentiment before listing day. It is not an official NSE or BSE price.',
+  },
+  {
+    question: 'Does IPO Insiders endorse Grey Market Premium (GMP)?',
+    answer:
+      'No. In adherence to SEBI guidelines, IPO Insiders does not promote or guarantee grey market premiums. All unlisted reference observations are strictly informational and separated from official exchange and SEBI filings.',
+  },
+];
 
 export const GMPTrackerPage: React.FC<GMPTrackerPageProps> = ({ navigate }) => {
   const pageContent = useSitePageContent('unlisted_price');
@@ -90,8 +101,39 @@ export const GMPTrackerPage: React.FC<GMPTrackerPageProps> = ({ navigate }) => {
     return 'Subdued';
   };
 
+  const breadcrumbs = useMemo(
+    () => [
+      { label: 'Home', path: '/' },
+      { label: 'IPO Unlisted Price Tracker', path: '/ipo/unlisted-price' },
+    ],
+    []
+  );
+
+  usePageSEO({
+    title: 'IPO Unlisted Price & Indicative Listing Estimates India',
+    description:
+      'Track unofficial indicative unlisted share prices, pre-listing spreads, and estimated listing returns for active and upcoming Indian Mainboard and SME IPOs.',
+    path: '/ipo/unlisted-price',
+    keywords: [
+      'IPO Unlisted Price',
+      'Unlisted Shares India',
+      'IPO Listing Price Estimate',
+      'Mainboard IPO Unlisted Price',
+      'SME IPO Unlisted Price',
+    ],
+    structuredData: [buildBreadcrumbSchema(breadcrumbs), buildFAQSchema(UNLISTED_FAQS)],
+  });
+
+  const handleLinkClick = (e: React.MouseEvent<HTMLAnchorElement>, path: string) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    e.preventDefault();
+    navigate(path);
+  };
+
   return (
-    <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-8">
+    <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-8 sm:py-10 space-y-8">
+      <Breadcrumbs items={breadcrumbs} navigate={navigate} />
+
       {/* Page Header */}
       <div className="space-y-2 border-b border-[#E6DFD3] pb-6">
         {pageContent.eyebrow && (
@@ -322,10 +364,20 @@ export const GMPTrackerPage: React.FC<GMPTrackerPageProps> = ({ navigate }) => {
                     }`}
                   >
                     <td className="py-4 px-4 font-sans">
-                      <div className="font-semibold text-[#1C1917] group-hover:text-[#14532D] transition-colors text-sm sm:text-[15px]">
-                        {ipo.company?.name || ipo.slug}
-                      </div>
-                      <div className="text-xs text-[#57534E] flex items-center gap-1.5 mt-0.5">
+                      <div className="flex items-start gap-2">
+                        <WatchlistButton slug={ipo.slug} companyName={ipo.company?.name} />
+                        <div>
+                          <a
+                            href={`/ipo/${ipo.slug}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleLinkClick(e, `/ipo/${ipo.slug}`);
+                            }}
+                            className="font-semibold text-[#1C1917] group-hover:text-[#14532D] transition-colors text-sm sm:text-[15px] block"
+                          >
+                            {ipo.company?.name || ipo.slug}
+                          </a>
+                          <div className="text-xs text-[#57534E] flex items-center gap-1.5 mt-0.5">
                         <span className={ipo.category === 'SME' ? 'text-[#9A5B13] font-medium' : 'text-[#14532D] font-medium'}>
                           {ipo.category}
                         </span>
@@ -337,6 +389,8 @@ export const GMPTrackerPage: React.FC<GMPTrackerPageProps> = ({ navigate }) => {
                             <span className="text-[#15803D] font-medium">Open</span>
                           </>
                         )}
+                          </div>
+                        </div>
                       </div>
                     </td>
 
@@ -412,6 +466,33 @@ export const GMPTrackerPage: React.FC<GMPTrackerPageProps> = ({ navigate }) => {
       </div>
 
       <PageExtraSections sections={pageContent.extra_sections} />
+
+      <SEOContentBlock
+        faqs={UNLISTED_FAQS}
+        relatedLinks={[
+          {
+            label: 'Open IPOs Today',
+            description: 'Live subscription multiples across QIB, NII & Retail.',
+            path: '/ipo/ongoing',
+          },
+          {
+            label: 'Listed Performance',
+            description: 'Compare verified NSE & BSE listing debut gains.',
+            path: '/ipo/listed',
+          },
+          {
+            label: 'Mainboard IPOs',
+            description: 'Dedicated tracker for NSE & BSE Mainboard issues.',
+            path: '/ipo/mainboard',
+          },
+          {
+            label: 'SME IPOs',
+            description: 'Dedicated tracker for NSE Emerge & BSE SME issues.',
+            path: '/ipo/sme',
+          },
+        ]}
+        navigate={navigate}
+      />
 
       {/* Allotment Modal */}
       <AllotmentCheckerModal

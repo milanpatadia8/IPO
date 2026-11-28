@@ -1546,13 +1546,39 @@ class IPODataStore {
     return Array.from(this.adminUsers.values());
   }
 
-  private logAudit(entry: Omit<AuditLog, 'id' | 'created_at'>) {
+  public recordAuditLog(
+    entry:
+      | Omit<AuditLog, 'id' | 'created_at'>
+      | {
+          admin_id: string;
+          admin_name: string;
+          action: string;
+          entity_type: string;
+          entity_id?: string;
+          changes?: Record<string, unknown>;
+        }
+  ): AuditLog {
+    if ('actor_id' in entry) {
+      return this.logAudit(entry);
+    }
+    return this.logAudit({
+      actor_id: entry.admin_id,
+      actor_name: entry.admin_name,
+      action: entry.action,
+      entity_type: entry.entity_type,
+      entity_id: entry.entity_id || 'system',
+      after_values: entry.changes,
+    });
+  }
+
+  private logAudit(entry: Omit<AuditLog, 'id' | 'created_at'>): AuditLog {
     const log: AuditLog = {
       ...entry,
       id: `audit-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       created_at: new Date().toISOString(),
     };
     this.auditLogs.unshift(log);
+    return log;
   }
 }
 

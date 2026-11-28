@@ -1,7 +1,9 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { AdminUser, AuthorizedAdminEntry } from '../../types/ipo';
 import { api } from '../../lib/api';
+import { useAuth } from '../../lib/auth';
 import { BOOTSTRAP_ADMIN_EMAIL } from '../../lib/firebase';
+import { SUPER_ADMIN_ROLE_ID, toEmployeeKey } from '../../lib/rbac';
 import {
   Shield,
   Clock,
@@ -20,9 +22,14 @@ interface AdminSettingsPageProps {
 }
 
 export const AdminSettingsPage: React.FC<AdminSettingsPageProps> = ({ adminUser }) => {
+  const { isSuperAdmin, can } = useAuth();
+  const canViewEmployees = can('employees', 'view');
+  const canEditSettings = can('website_settings', 'edit');
+
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [authorizedAdmins, setAuthorizedAdmins] = useState<AuthorizedAdminEntry[]>([]);
   const [newAdminEmail, setNewAdminEmail] = useState('');
+  const [newAdminLevel, setNewAdminLevel] = useState<'admin' | 'super_admin'>('admin');
   const [addingEmail, setAddingEmail] = useState(false);
   const [revokingEmail, setRevokingEmail] = useState<string | null>(null);
   const [gmpStalenessHours, setGmpStalenessHours] = useState('24');
@@ -40,8 +47,8 @@ export const AdminSettingsPage: React.FC<AdminSettingsPageProps> = ({ adminUser 
   const loadData = async () => {
     try {
       const [u, authList, settings] = await Promise.all([
-        api.adminGetUsers(),
-        api.adminGetAuthorizedAdmins(),
+        canViewEmployees ? api.adminGetUsers().catch(() => []) : Promise.resolve([]),
+        canViewEmployees ? api.adminGetAuthorizedAdmins().catch(() => []) : Promise.resolve([]),
         api.adminGetSettings(),
       ]);
       setUsers(u);
@@ -55,7 +62,7 @@ export const AdminSettingsPage: React.FC<AdminSettingsPageProps> = ({ adminUser 
 
   useEffect(() => {
     loadData();
-  }, []);
+  }, [canViewEmployees]);
 
   const showNotice = (type: 'success' | 'error', text: string) => {
     setNotice({ type, text });
@@ -70,14 +77,53 @@ export const AdminSettingsPage: React.FC<AdminSettingsPageProps> = ({ adminUser 
     if (!cleaned) return;
     setAddingEmail(true);
     try {
-      const added = await api.adminAuthorizeEmail(cleaned);
-      setNewAdminEmail('');
-      showNotice(
-        'success',
-        added.has_account
-          ? `${added.email} now has Admin role access.`
-          : `${added.email} has been pre-authorized. They will automatically get Admin access when they sign up or login.`
-      );
+      if (newAdminLevel === 'super_admin' && isSuperAdmin) {
+        const empKey = toEmployeeKey(cleaned);
+        const existingEmployees = await api.adminGetEmployees().catch(() => []);
+        const existingEmp = existingEmployees.find(
+          (emp) => emp.id === empKey || emp.email.toLowerCase() === cleaned
+        );
+        if (existingEmp) {
+          await api.adminUpdateEmployee(
+            existingEmp.id,
+            {
+              full_name: existingEmp.full_name,
+              department: existingEmp.department || 'Executive Governance',
+              role_id: SUPER_ADMIN_ROLE_ID,
+              status: 'active',
+              notes: existingEmp.notes || 'Assigned Super Admin via Website Settings',
+            },
+            adminUser
+          );
+        } else {
+          const fallbackName = cleaned.split('@')[0].replace(/[._-]+/g, ' ').trim() || 'Super Admin';
+          await api.adminCreateEmployee(
+            {
+              email: cleaned,
+              full_name: fallbackName.length >= 2 ? fallbackName : 'Super Admin',
+              department: 'Executive Governance',
+              role_id: SUPER_ADMIN_ROLE_ID,
+              status: 'active',
+              notes: 'Assigned Super Admin via Website Settings',
+            },
+            adminUser
+          );
+        }
+        setNewAdminEmail('');
+        showNotice(
+          'success',
+          `${cleaned} has been assigned Super Admin privileges. They will automatically receive full Super Admin access upon sign-in.`
+        );
+      } else {
+        const added = await api.adminAuthorizeEmail(cleaned);
+        setNewAdminEmail('');
+        showNotice(
+          'success',
+          added.has_account
+            ? `${added.email} now has Admin role access.`
+            : `${added.email} has been pre-authorized. They will automatically get Admin access when they sign up or login.`
+        );
+      }
       await loadData();
     } catch (err) {
       showNotice('error', err instanceof Error ? err.message : 'Unable to authorize email.');
@@ -189,6 +235,7 @@ export const AdminSettingsPage: React.FC<AdminSettingsPageProps> = ({ adminUser 
       )}
 
       {/* Grant Admin Role by Email ID */}
+      {canViewEmployees && (
       <div className="bg-white border border-[#EAEAEA] rounded-xl p-5 space-y-4">
         <div className="border-b border-[#EAEAEA] pb-3">
           <h2 className="text-base font-semibold text-[#111827] flex items-center gap-2">
@@ -196,30 +243,49 @@ export const AdminSettingsPage: React.FC<AdminSettingsPageProps> = ({ adminUser 
             <span>Authorized Admin Email IDs ({authorizedAdmins.length})</span>
           </h2>
           <p className="text-xs text-[#6B7280] mt-1">
-            Add any email ID below to grant Admin access. If the person signs up or logs in with that email, they will automatically receive the Admin role.
+            Add any email ID below to grant Admin access. If the person signs up or logs in with that email, they will automatically receive the Admin role. Only Super Admin can modify authorized emails.
           </p>
         </div>
 
+        {isSuperAdmin && (
         <form onSubmit={handleGrantAdminEmail} className="flex flex-col sm:flex-row gap-2.5">
           <div className="relative flex-1">
             <Mail className="w-4 h-4 text-[#6B7280] absolute left-3 top-3 pointer-events-none" />
             <input
               type="email"
               required
-              placeholder="Enter email ID to grant Admin access (e.g. team@domain.com)"
+              placeholder="Enter email ID to grant Admin or Super Admin access"
               value={newAdminEmail}
               onChange={(e) => setNewAdminEmail(e.target.value)}
               className="w-full h-10 pl-9 pr-3 text-sm bg-[#FAFAFA] border border-[#E5E7EB] focus:border-[#111827] rounded-lg outline-none text-[#111827]"
             />
           </div>
+          <select
+            value={newAdminLevel}
+            onChange={(e) => setNewAdminLevel(e.target.value as 'admin' | 'super_admin')}
+            aria-label="Access level"
+            className="h-10 px-3 text-sm font-medium bg-[#FAFAFA] border border-[#E5E7EB] focus:border-[#111827] rounded-lg outline-none text-[#111827]"
+          >
+            <option value="admin">Admin</option>
+            <option value="super_admin">Super Admin</option>
+          </select>
           <button
             type="submit"
             disabled={addingEmail}
-            className="h-10 px-4 bg-[#111827] hover:bg-[#1F2937] text-white text-sm font-medium rounded-lg transition-colors shrink-0 disabled:opacity-50"
+            className={`h-10 px-4 text-white text-sm font-medium rounded-lg transition-colors shrink-0 disabled:opacity-50 ${
+              newAdminLevel === 'super_admin'
+                ? 'bg-[#9A5B13] hover:bg-[#7C4A10]'
+                : 'bg-[#111827] hover:bg-[#1F2937]'
+            }`}
           >
-            {addingEmail ? 'Granting...' : 'Grant Admin Access'}
+            {addingEmail
+              ? 'Granting...'
+              : newAdminLevel === 'super_admin'
+              ? 'Assign Super Admin'
+              : 'Grant Admin Access'}
           </button>
         </form>
+        )}
 
         {/* Filter Authorized Admins */}
         <div className="flex flex-col sm:flex-row sm:items-center gap-2">
@@ -301,7 +367,7 @@ export const AdminSettingsPage: React.FC<AdminSettingsPageProps> = ({ adminUser 
                 <div>
                   {entry.is_primary || isSelf ? (
                     <span className="text-xs text-[#6B7280]">Protected</span>
-                  ) : (
+                  ) : isSuperAdmin ? (
                     <button
                       type="button"
                       disabled={revokingEmail === entry.email}
@@ -311,6 +377,8 @@ export const AdminSettingsPage: React.FC<AdminSettingsPageProps> = ({ adminUser 
                       <Trash2 className="w-3.5 h-3.5" />
                       <span>{revokingEmail === entry.email ? 'Revoking...' : 'Revoke Access'}</span>
                     </button>
+                  ) : (
+                    <span className="text-xs text-[#6B7280]">Super Admin only</span>
                   )}
                 </div>
               </div>
@@ -319,8 +387,10 @@ export const AdminSettingsPage: React.FC<AdminSettingsPageProps> = ({ adminUser 
           )}
         </div>
       </div>
+      )}
 
       {/* Registered Users & Role Directory */}
+      {canViewEmployees && (
       <div className="bg-white border border-[#EAEAEA] rounded-xl p-5 space-y-4">
         <div className="flex items-center justify-between border-b border-[#EAEAEA] pb-3">
           <h2 className="text-base font-semibold text-[#111827] flex items-center gap-2">
@@ -422,7 +492,7 @@ export const AdminSettingsPage: React.FC<AdminSettingsPageProps> = ({ adminUser 
                   </div>
 
                   <div>
-                    {canModify ? (
+                    {canModify && isSuperAdmin ? (
                       <button
                         type="button"
                         disabled={updatingUid === u.id}
@@ -440,7 +510,9 @@ export const AdminSettingsPage: React.FC<AdminSettingsPageProps> = ({ adminUser 
                           : 'Authorize Admin'}
                       </button>
                     ) : (
-                      <span className="text-xs text-[#6B7280]">Protected Account</span>
+                      <span className="text-xs text-[#6B7280]">
+                        {!canModify ? 'Protected Account' : 'Super Admin only'}
+                      </span>
                     )}
                   </div>
                 </div>
@@ -449,6 +521,7 @@ export const AdminSettingsPage: React.FC<AdminSettingsPageProps> = ({ adminUser 
           )}
         </div>
       </div>
+      )}
 
       {/* Freshness Thresholds Form */}
       <div className="bg-white border border-[#EAEAEA] rounded-xl p-5 space-y-4">
@@ -467,9 +540,10 @@ export const AdminSettingsPage: React.FC<AdminSettingsPageProps> = ({ adminUser 
                 type="number"
                 min={1}
                 max={168}
+                disabled={!canEditSettings}
                 value={gmpStalenessHours}
                 onChange={(e) => setGmpStalenessHours(e.target.value)}
-                className="w-full h-10 px-3 text-sm bg-[#FAFAFA] border border-[#E5E7EB] rounded-lg tabular-nums outline-none focus:border-[#111827]"
+                className="w-full h-10 px-3 text-sm bg-[#FAFAFA] border border-[#E5E7EB] rounded-lg tabular-nums outline-none focus:border-[#111827] disabled:opacity-60"
               />
               <span className="text-xs text-[#6B7280] mt-1 block">
                 Quotes older than this limit are marked as stale.
@@ -484,9 +558,10 @@ export const AdminSettingsPage: React.FC<AdminSettingsPageProps> = ({ adminUser 
                 type="number"
                 min={1}
                 max={168}
+                disabled={!canEditSettings}
                 value={subStalenessHours}
                 onChange={(e) => setSubStalenessHours(e.target.value)}
-                className="w-full h-10 px-3 text-sm bg-[#FAFAFA] border border-[#E5E7EB] rounded-lg tabular-nums outline-none focus:border-[#111827]"
+                className="w-full h-10 px-3 text-sm bg-[#FAFAFA] border border-[#E5E7EB] rounded-lg tabular-nums outline-none focus:border-[#111827] disabled:opacity-60"
               />
               <span className="text-xs text-[#6B7280] mt-1 block">
                 Bidding figures flagged after market closing session.
@@ -494,13 +569,19 @@ export const AdminSettingsPage: React.FC<AdminSettingsPageProps> = ({ adminUser 
             </div>
           </div>
 
-          <button
-            type="submit"
-            disabled={savingSettings}
-            className="px-4 py-2 bg-[#111827] text-white text-sm rounded-lg font-medium hover:bg-[#1F2937] transition-colors disabled:opacity-50"
-          >
-            {savingSettings ? 'Saving...' : 'Save Freshness Rules'}
-          </button>
+          {canEditSettings ? (
+            <button
+              type="submit"
+              disabled={savingSettings}
+              className="px-4 py-2 bg-[#111827] text-white text-sm rounded-lg font-medium hover:bg-[#1F2937] transition-colors disabled:opacity-50"
+            >
+              {savingSettings ? 'Saving...' : 'Save Freshness Rules'}
+            </button>
+          ) : (
+            <p className="text-xs text-[#6B7280]">
+              Read-only access. Website Settings edit permission is required to modify staleness thresholds.
+            </p>
+          )}
         </form>
       </div>
 

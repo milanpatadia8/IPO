@@ -7,6 +7,7 @@ import {
   PaymentMode,
 } from '../../types/ipo';
 import { api, IPOApplication } from '../../lib/api';
+import { useAuth } from '../../lib/auth';
 import { formatIndianDate, formatIndianTimestamp } from '../../lib/calculations';
 import {
   Users,
@@ -52,6 +53,10 @@ function escapeCsvCell(value: unknown): string {
 }
 
 export const AdminClientsPage: React.FC<AdminClientsPageProps> = ({ adminUser: _adminUser }) => {
+  const { can } = useAuth();
+  const canCreate = can('reports', 'create');
+  const canEdit = can('reports', 'edit');
+  const canDelete = can('reports', 'delete');
   const [activeSubTab, setActiveSubTab] = useState<'clients' | 'applications'>('clients');
   const [clients, setClients] = useState<ClientRecord[]>([]);
   const [applications, setApplications] = useState<IPOApplication[]>([]);
@@ -447,14 +452,16 @@ export const AdminClientsPage: React.FC<AdminClientsPageProps> = ({ adminUser: _
                 <Download className="w-3.5 h-3.5" />
                 <span>Export CSV</span>
               </button>
-              <button
-                type="button"
-                onClick={openCreateModal}
-                className="h-9 px-3.5 text-xs font-semibold text-white bg-[#111827] hover:bg-[#1F2937] rounded-lg transition-colors flex items-center gap-1.5"
-              >
-                <Plus className="w-4 h-4" />
-                <span>Add Client</span>
-              </button>
+              {canCreate && (
+                <button
+                  type="button"
+                  onClick={openCreateModal}
+                  className="h-9 px-3.5 text-xs font-semibold text-white bg-[#111827] hover:bg-[#1F2937] rounded-lg transition-colors flex items-center gap-1.5"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>Add Client</span>
+                </button>
+              )}
             </>
           )}
         </div>
@@ -762,22 +769,26 @@ export const AdminClientsPage: React.FC<AdminClientsPageProps> = ({ adminUser: _
                                 <IndianRupee className="w-3 h-3" />
                                 <span>Fees</span>
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => openEditModal(client)}
-                                className="p-1.5 text-[#4B5563] hover:text-[#111827] hover:bg-[#F3F4F6] rounded-md transition-colors"
-                                title="Edit client"
-                              >
-                                <Edit2 className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeleteId(client.id)}
-                                className="p-1.5 text-[#6B7280] hover:text-[#DC2626] hover:bg-red-50 rounded-md transition-colors"
-                                title="Delete client"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
+                              {canEdit && (
+                                <button
+                                  type="button"
+                                  onClick={() => openEditModal(client)}
+                                  className="p-1.5 text-[#4B5563] hover:text-[#111827] hover:bg-[#F3F4F6] rounded-md transition-colors"
+                                  title="Edit client"
+                                >
+                                  <Edit2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                              {canDelete && (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteId(client.id)}
+                                  className="p-1.5 text-[#6B7280] hover:text-[#DC2626] hover:bg-red-50 rounded-md transition-colors"
+                                  title="Delete client"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
                             </div>
                           )}
                         </td>
@@ -1267,6 +1278,7 @@ export const AdminClientsPage: React.FC<AdminClientsPageProps> = ({ adminUser: _
             )}
 
             {/* Add Payment Form */}
+            {canEdit && (
             <form
               onSubmit={handleAddPayment}
               className="p-4 bg-white border border-[#EAEAEA] rounded-xl space-y-3 text-xs"
@@ -1347,6 +1359,7 @@ export const AdminClientsPage: React.FC<AdminClientsPageProps> = ({ adminUser: _
                 </button>
               </div>
             </form>
+            )}
 
             {/* Payment History List */}
             <div className="space-y-2">
@@ -1382,15 +1395,17 @@ export const AdminClientsPage: React.FC<AdminClientsPageProps> = ({ adminUser: _
                           {' · '}Recorded by {p.recorded_by}
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        disabled={payBusy}
-                        onClick={() => handleDeletePayment(p.id)}
-                        className="p-1.5 text-[#6B7280] hover:text-[#DC2626] rounded transition-colors"
-                        title="Remove payment entry"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      {canDelete && (
+                        <button
+                          type="button"
+                          disabled={payBusy}
+                          onClick={() => handleDeletePayment(p.id)}
+                          className="p-1.5 text-[#6B7280] hover:text-[#DC2626] rounded transition-colors"
+                          title="Remove payment entry"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                   ))}
                 </div>

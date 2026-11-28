@@ -1,26 +1,35 @@
 <!doctype html>
-<html lang="en">
+<html lang="en-IN">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#14532D" />
+    <meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large" />
     <link rel="icon" href="/favicon.ico" />
-    <title>IPO Insiders – Live Bidding, Subscription Status, Unlisted Price & Calendar</title>
+    <link rel="canonical" href="https://ipoinsiders.ai.studio/" />
+    <title>IPO Insiders – Upcoming IPOs, Live Subscription Status, Calendar & Unlisted Price</title>
     <meta
       name="description"
-      content="Comprehensive Indian IPO intelligence on IPO Insiders. Track live subscription multiples across QIB, NII, Retail, indicative unlisted prices, and verified listing returns."
+      content="Track live Indian Mainboard & SME IPOs on NSE and BSE — upcoming IPO calendar, live QIB/NII/Retail subscription status, indicative unlisted prices, and allotment status."
     />
-    <meta property="og:title" content="IPO Insiders – Live Bidding, Subscription Status, Unlisted Price & Calendar" />
+    <meta
+      name="keywords"
+      content="Upcoming IPOs, IPO Calendar, Live IPO Subscription Status, IPO Unlisted Price, IPO Allotment Status, Mainboard IPOs, SME IPOs, Indian IPO Tracker, NSE IPO, BSE IPO"
+    />
+    <meta property="og:title" content="IPO Insiders – Upcoming IPOs, Live Subscription Status, Calendar & Unlisted Price" />
     <meta
       property="og:description"
-      content="Comprehensive Indian IPO intelligence on IPO Insiders. Track live subscription multiples across QIB, NII, Retail, indicative unlisted prices, and verified listing returns."
+      content="Track live Indian Mainboard & SME IPOs on NSE and BSE — upcoming IPO calendar, live QIB/NII/Retail subscription status, indicative unlisted prices, and allotment status."
     />
     <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://ipoinsiders.ai.studio/" />
     <meta property="og:site_name" content="IPO Insiders" />
+    <meta property="og:locale" content="en_IN" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="IPO Insiders – Live Bidding, Subscription Status, Unlisted Price & Calendar" />
+    <meta name="twitter:title" content="IPO Insiders – Upcoming IPOs, Live Subscription Status, Calendar & Unlisted Price" />
     <meta
       name="twitter:description"
-      content="Comprehensive Indian IPO intelligence on IPO Insiders. Track live subscription multiples across QIB, NII, Retail, indicative unlisted prices, and verified listing returns."
+      content="Track live Indian Mainboard & SME IPOs on NSE and BSE — upcoming IPO calendar, live QIB/NII/Retail subscription status, indicative unlisted prices, and allotment status."
     />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -31,12 +40,29 @@
     <script type="application/ld+json">
     {
       "@context": "https://schema.org",
-      "@type": "FinancialService",
-      "name": "IPO Insiders",
-      "description": "Comprehensive Indian IPO tracking platform for Mainboard and SME IPOs with live subscription status, Unlisted Price tracker, listing performance, and IPO calendar.",
-      "currenciesAccepted": "INR",
-      "areaServed": "India",
-      "serviceType": "IPO Tracking and Financial Analytics"
+      "@graph": [
+        {
+          "@type": "Organization",
+          "name": "IPO Insiders",
+          "url": "https://ipoinsiders.ai.studio/",
+          "description": "Indian IPO information platform tracking Mainboard & SME IPOs, live subscription status, indicative unlisted prices, IPO calendar, and registrar allotment status.",
+          "areaServed": "IN"
+        },
+        {
+          "@type": "WebSite",
+          "name": "IPO Insiders",
+          "url": "https://ipoinsiders.ai.studio/",
+          "inLanguage": "en-IN",
+          "potentialAction": {
+            "@type": "SearchAction",
+            "target": {
+              "@type": "EntryPoint",
+              "urlTemplate": "https://ipoinsiders.ai.studio/ipo/ongoing?search={search_term_string}"
+            },
+            "query-input": "required name=search_term_string"
+          }
+        }
+      ]
     }
     </script>
   </head>

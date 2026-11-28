@@ -16,6 +16,8 @@ import {
   deleteField,
   query,
   where,
+  orderBy,
+  limit,
   serverTimestamp,
 } from 'firebase/firestore';
 import {
@@ -55,7 +57,36 @@ import {
   SitePolicySection,
   SitePageKey,
   SitePageContent,
+  FounderProfile,
+  FounderPhotoPosition,
+  EditorialArticle,
+  ArticleStatus,
+  ArticleApprovalStatus,
+  VisitorEvent,
+  VisitorAnalyticsSummary,
+  AnalyticsTimeRange,
 } from '../types/ipo';
+import {
+  computeVisitorAnalyticsSummary,
+  filterEventsByRange,
+  sanitizeVisitorEventInput,
+} from './analytics-core';
+import {
+  RBACModule,
+  RBACAction,
+  RBACRoleDefinition,
+  RBACPermissionsMatrix,
+  EmployeeAccount,
+  EmployeeStatus,
+  EffectiveAccess,
+  SUPER_ADMIN_ROLE_ID,
+  cloneDefaultRBACRoles,
+  sanitizePermissionsMatrix,
+  toEmployeeKey,
+  slugifyRoleId,
+  buildUserAccess,
+  hasPermission,
+} from './rbac';
 import {
   calculateListingGainPercentage,
   calculateIndicativeGainPercentage,
@@ -64,6 +95,7 @@ import {
   INVESTOR_LOT_CATEGORIES,
 } from './calculations';
 import { DEFAULT_SITE_POLICIES } from './defaultPolicies';
+import { DEFAULT_FOUNDERS } from './defaultFounders';
 import {
   DEFAULT_SITE_PAGES,
   SITE_PAGE_KEYS,
@@ -780,12 +812,94 @@ class ApiClient {
   // Optional bearer token retained for compatibility with backend routes if used
   private bearerToken: string | null = null;
 
+  // Lightweight in-memory TTL + in-flight deduplication caches for instant SPA navigation
+  private static readonly CACHE_TTL_MS = 45_000;
+  private iposCache: { data: IPO[]; fetchedAt: number } | null = null;
+  private iposInFlight: Promise<IPO[]> | null = null;
+  private policiesCache: { data: SitePolicy[]; fetchedAt: number } | null = null;
+  private policiesInFlight: Promise<SitePolicy[]> | null = null;
+  private sitePagesCache: { data: Record<SitePageKey, SitePageContent>; fetchedAt: number } | null = null;
+  private sitePagesInFlight: Promise<Record<SitePageKey, SitePageContent>> | null = null;
+  private foundersCache: { data: FounderProfile[]; fetchedAt: number } | null = null;
+  private foundersInFlight: Promise<FounderProfile[]> | null = null;
+
+  public invalidateIPOsCache(): void {
+    this.iposCache = null;
+    this.iposInFlight = null;
+  }
+
+  public invalidatePoliciesCache(): void {
+    this.policiesCache = null;
+    this.policiesInFlight = null;
+  }
+
+  public invalidateSitePagesCache(): void {
+    this.sitePagesCache = null;
+    this.sitePagesInFlight = null;
+  }
+
+  public invalidateFoundersCache(): void {
+    this.foundersCache = null;
+    this.foundersInFlight = null;
+  }
+
+  private currentAccess: EffectiveAccess = buildUserAccess();
+
   public setAuthToken(token: string | null): void {
     this.bearerToken = token;
   }
 
   public getAuthToken(): string | null {
     return this.bearerToken;
+  }
+
+  public setCurrentAccess(access: EffectiveAccess | null | undefined): void {
+    this.currentAccess = access || buildUserAccess();
+  }
+
+  public getCurrentAccess(): EffectiveAccess {
+    return this.currentAccess;
+  }
+
+  private requireSuperAdminAccess(context = 'this action'): void {
+    if (!this.currentAccess.isStaff || !this.currentAccess.isSuperAdmin) {
+      throw new Error(`Super Admin access required to perform ${context}.`);
+    }
+  }
+
+  private requireStaffPermission(module: RBACModule, action: RBACAction): void {
+    if (!hasPermission(this.currentAccess, module, action)) {
+      throw new Error(
+        `Access denied: your role (${this.currentAccess.roleName}) lacks "${action}" permission for ${module.replace(/_/g, ' ')}.`
+      );
+    }
+  }
+
+  private async requestJson<T>(url: string, init: RequestInit = {}): Promise<T> {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...(init.headers as Record<string, string> | undefined),
+    };
+    if (this.bearerToken) {
+      headers.Authorization = `Bearer ${this.bearerToken}`;
+    } else if (auth.currentUser) {
+      try {
+        const idToken = await auth.currentUser.getIdToken();
+        if (idToken) headers.Authorization = `Bearer ${idToken}`;
+      } catch {
+        // continue
+      }
+    }
+    const res = await fetch(url, { ...init, headers });
+    const body = (await res.json().catch(() => ({}))) as {
+      success?: boolean;
+      data?: T;
+      error?: string;
+    };
+    if (!res.ok || body.success === false) {
+      throw new Error(body.error || `Request failed (${res.status})`);
+    }
+    return body.data as T;
   }
 
   private requireCloudUser(): { uid: string; email: string; displayName: string } {
@@ -814,6 +928,18 @@ class ApiClient {
     before?: unknown;
     after?: unknown;
   }): Promise<void> {
+    // Immediately invalidate corresponding client read cache on any admin mutation
+    const et = entry.entityType.toLowerCase();
+    if (et.includes('ipo') || et.includes('gmp') || et.includes('sub') || et.includes('listing') || et.includes('import') || et.includes('feed')) {
+      this.invalidateIPOsCache();
+    } else if (et.includes('policy')) {
+      this.invalidatePoliciesCache();
+    } else if (et.includes('site_page')) {
+      this.invalidateSitePagesCache();
+    } else if (et.includes('founder')) {
+      this.invalidateFoundersCache();
+    }
+
     const fbUser = auth.currentUser;
     if (!fbUser || !fbUser.emailVerified) return;
 
@@ -859,6 +985,33 @@ class ApiClient {
   // PUBLIC IPO READS (Cloud Firestore — Works Without Login)
   // =====================================================================
 
+  private async fetchRawAllIPOs(): Promise<IPO[]> {
+    const now = Date.now();
+    if (this.iposCache && now - this.iposCache.fetchedAt < ApiClient.CACHE_TTL_MS) {
+      return this.iposCache.data;
+    }
+    if (this.iposInFlight) {
+      return this.iposInFlight;
+    }
+
+    const promise = (async () => {
+      try {
+        const q = query(collection(db, 'ipos'), where('visibility', '==', 'members'));
+        const snap = await getDocs(q);
+        const hydrated = snap.docs.map((d) => hydrateIPO(d.data() as Record<string, unknown>));
+        this.iposCache = { data: hydrated, fetchedAt: Date.now() };
+        return hydrated;
+      } catch (err) {
+        handleFirestoreError(err, OperationType.LIST, 'ipos');
+      } finally {
+        this.iposInFlight = null;
+      }
+    })();
+
+    this.iposInFlight = promise;
+    return promise;
+  }
+
   public async getAllIPOs(filter?: {
     status?: IPOStatus | 'all';
     category?: IPOCategory | 'all';
@@ -866,14 +1019,7 @@ class ApiClient {
     search?: string;
     sort?: 'date_desc' | 'date_asc' | 'gain_desc' | 'gain_asc' | 'size_desc' | 'name_asc';
   }): Promise<IPO[]> {
-    let list: IPO[] = [];
-    try {
-      const q = query(collection(db, 'ipos'), where('visibility', '==', 'members'));
-      const snap = await getDocs(q);
-      list = snap.docs.map((d) => hydrateIPO(d.data() as Record<string, unknown>));
-    } catch (err) {
-      handleFirestoreError(err, OperationType.LIST, 'ipos');
-    }
+    let list: IPO[] = [...(await this.fetchRawAllIPOs())];
 
     if (filter) {
       if (filter.status && filter.status !== 'all') {
@@ -1071,7 +1217,7 @@ class ApiClient {
           company_name: name,
           slug: ipo.slug,
           category: ipo.category,
-          event_type: 'Open Date',
+          event_type: 'Issue Opens',
           event_date: ipo.open_date,
           status: ipo.status,
         });
@@ -1082,7 +1228,7 @@ class ApiClient {
           company_name: name,
           slug: ipo.slug,
           category: ipo.category,
-          event_type: 'Close Date',
+          event_type: 'Issue Closes',
           event_date: ipo.close_date,
           status: ipo.status,
         });
@@ -1093,8 +1239,30 @@ class ApiClient {
           company_name: name,
           slug: ipo.slug,
           category: ipo.category,
-          event_type: 'Allotment',
+          event_type: 'Basis of Allotment',
           event_date: ipo.allotment_date,
+          status: ipo.status,
+        });
+      }
+      if (ipo.refund_date) {
+        events.push({
+          ipo_id: ipo.id,
+          company_name: name,
+          slug: ipo.slug,
+          category: ipo.category,
+          event_type: 'Refund Initiation',
+          event_date: ipo.refund_date,
+          status: ipo.status,
+        });
+      }
+      if (ipo.demat_credit_date) {
+        events.push({
+          ipo_id: ipo.id,
+          company_name: name,
+          slug: ipo.slug,
+          category: ipo.category,
+          event_type: 'Demat Credit',
+          event_date: ipo.demat_credit_date,
           status: ipo.status,
         });
       }
@@ -1104,7 +1272,7 @@ class ApiClient {
           company_name: name,
           slug: ipo.slug,
           category: ipo.category,
-          event_type: 'Listing',
+          event_type: 'Listing Date',
           event_date: ipo.listing_date,
           status: ipo.status,
         });
@@ -3135,36 +3303,55 @@ class ApiClient {
   }
 
   public async getSitePolicies(): Promise<SitePolicy[]> {
-    try {
-      const [snap, settingsSnap] = await Promise.all([
-        getDocs(query(collection(db, 'site_policies'), where('visibility', '==', 'public'))),
-        getDoc(doc(db, 'app_settings', 'global')),
-      ]);
-
-      const policiesCustomized =
-        settingsSnap.exists() && settingsSnap.data().policiesCustomized === true;
-
-      if (snap.empty && !policiesCustomized) {
-        return DEFAULT_SITE_POLICIES.map((p) => ({
-          ...p,
-          sections: p.sections.map((s) => ({ ...s })),
-        }));
-      }
-
-      return snap.docs
-        .map((d) => {
-          const data = d.data() as Record<string, unknown>;
-          return {
-            ...(data as unknown as SitePolicy),
-            sections: Array.isArray(data.sections)
-              ? (data.sections as SitePolicySection[])
-              : [],
-          };
-        })
-        .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0));
-    } catch (err) {
-      handleFirestoreError(err, OperationType.LIST, 'site_policies');
+    const now = Date.now();
+    if (this.policiesCache && now - this.policiesCache.fetchedAt < ApiClient.CACHE_TTL_MS) {
+      return this.policiesCache.data;
     }
+    if (this.policiesInFlight) {
+      return this.policiesInFlight;
+    }
+
+    const promise = (async () => {
+      try {
+        const [snap, settingsSnap] = await Promise.all([
+          getDocs(query(collection(db, 'site_policies'), where('visibility', '==', 'public'))),
+          getDoc(doc(db, 'app_settings', 'global')),
+        ]);
+
+        const policiesCustomized =
+          settingsSnap.exists() && settingsSnap.data().policiesCustomized === true;
+
+        let result: SitePolicy[];
+        if (snap.empty && !policiesCustomized) {
+          result = DEFAULT_SITE_POLICIES.map((p) => ({
+            ...p,
+            sections: p.sections.map((s) => ({ ...s })),
+          }));
+        } else {
+          result = snap.docs
+            .map((d) => {
+              const data = d.data() as Record<string, unknown>;
+              return {
+                ...(data as unknown as SitePolicy),
+                sections: Array.isArray(data.sections)
+                  ? (data.sections as SitePolicySection[])
+                  : [],
+              };
+            })
+            .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0));
+        }
+
+        this.policiesCache = { data: result, fetchedAt: Date.now() };
+        return result;
+      } catch (err) {
+        handleFirestoreError(err, OperationType.LIST, 'site_policies');
+      } finally {
+        this.policiesInFlight = null;
+      }
+    })();
+
+    this.policiesInFlight = promise;
+    return promise;
   }
 
   public async adminCreatePolicy(
@@ -3181,6 +3368,7 @@ class ApiClient {
     },
     admin: AdminUser
   ): Promise<SitePolicy> {
+    this.requireSuperAdminAccess('creating website policies');
     const user = this.requireCloudUser();
     const title = String(payload.title || '').trim();
     if (!title) {
@@ -3256,6 +3444,7 @@ class ApiClient {
     },
     admin: AdminUser
   ): Promise<SitePolicy> {
+    this.requireSuperAdminAccess('editing website policies');
     const user = this.requireCloudUser();
     const title = String(payload.title || '').trim();
     if (!title) {
@@ -3335,6 +3524,7 @@ class ApiClient {
   }
 
   public async adminDeletePolicy(id: string, admin: AdminUser): Promise<void> {
+    this.requireSuperAdminAccess('deleting website policies');
     const user = this.requireCloudUser();
 
     try {
@@ -3430,22 +3620,39 @@ class ApiClient {
   }
 
   public async getSitePages(): Promise<Record<SitePageKey, SitePageContent>> {
-    try {
-      const snap = await getDocs(
-        query(collection(db, 'site_pages'), where('visibility', '==', 'public'))
-      );
-      if (snap.empty) {
-        return cloneDefaultSitePages();
-      }
-      const docs = snap.docs.map((d) => ({
-        ...(d.data() as Partial<SitePageContent>),
-        id: d.id as SitePageKey,
-      }));
-      return mergeSitePages(docs);
-    } catch (err) {
-      console.warn('Unable to load site_pages from Firestore; falling back to defaults:', err);
-      return cloneDefaultSitePages();
+    const now = Date.now();
+    if (this.sitePagesCache && now - this.sitePagesCache.fetchedAt < ApiClient.CACHE_TTL_MS) {
+      return this.sitePagesCache.data;
     }
+    if (this.sitePagesInFlight) {
+      return this.sitePagesInFlight;
+    }
+
+    const promise = (async () => {
+      try {
+        const snap = await getDocs(
+          query(collection(db, 'site_pages'), where('visibility', '==', 'public'))
+        );
+        const result = snap.empty
+          ? cloneDefaultSitePages()
+          : mergeSitePages(
+              snap.docs.map((d) => ({
+                ...(d.data() as Partial<SitePageContent>),
+                id: d.id as SitePageKey,
+              }))
+            );
+        this.sitePagesCache = { data: result, fetchedAt: Date.now() };
+        return result;
+      } catch (err) {
+        console.warn('Unable to load site_pages from Firestore; falling back to defaults:', err);
+        return cloneDefaultSitePages();
+      } finally {
+        this.sitePagesInFlight = null;
+      }
+    })();
+
+    this.sitePagesInFlight = promise;
+    return promise;
   }
 
   public async adminSaveSitePage(
@@ -3463,6 +3670,7 @@ class ApiClient {
     },
     admin: AdminUser
   ): Promise<SitePageContent> {
+    this.requireSuperAdminAccess('editing website pages');
     const user = this.requireCloudUser();
     if (!SITE_PAGE_KEYS.includes(pageKey)) {
       throw new Error(`Unsupported website page key "${pageKey}".`);
@@ -3558,6 +3766,7 @@ class ApiClient {
   }
 
   public async adminResetSitePage(pageKey: SitePageKey, admin: AdminUser): Promise<void> {
+    this.requireSuperAdminAccess('resetting website pages');
     const user = this.requireCloudUser();
     if (!SITE_PAGE_KEYS.includes(pageKey)) {
       throw new Error(`Unsupported website page key "${pageKey}".`);
@@ -3580,6 +3789,1278 @@ class ApiClient {
       entityId: pageKey,
       after: { restored_default: true },
     });
+  }
+
+  // =========================================================================
+  // OUR FOUNDERS EDITORIAL PROFILES (Cloud Firestore /founders)
+  // =========================================================================
+  private sanitizeFounderPhotoUrl(raw?: string): string {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return '';
+    if (trimmed.length > 450000) {
+      throw new Error(
+        'Photograph is too large to save. Please upload a smaller image or compress it below 320 KB.'
+      );
+    }
+    const isHttp = /^https?:\/\/\S+$/i.test(trimmed);
+    const isDataImage = /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed);
+    if (!isHttp && !isDataImage) {
+      throw new Error(
+        'Photograph must be a valid https:// image URL or an uploaded JPG, PNG, or WebP file.'
+      );
+    }
+    return trimmed;
+  }
+
+  private normalizeFounderDoc(id: string, raw: Record<string, unknown>): FounderProfile {
+    const pos = raw.photo_position;
+    const validPos: FounderPhotoPosition =
+      pos === 'top' || pos === 'upper' || pos === 'center' ? pos : 'top';
+    const vis = raw.visibility === 'hidden' ? 'hidden' : 'public';
+    return {
+      id: String(raw.id || id),
+      name: String(raw.name || '').trim(),
+      designation: String(raw.designation || '').trim(),
+      credentials: typeof raw.credentials === 'string' ? raw.credentials : undefined,
+      bio: String(raw.bio || '').trim(),
+      quote: typeof raw.quote === 'string' ? raw.quote : undefined,
+      photo_url: typeof raw.photo_url === 'string' ? raw.photo_url : '',
+      photo_caption: typeof raw.photo_caption === 'string' ? raw.photo_caption : undefined,
+      photo_position: validPos,
+      linkedin_url: typeof raw.linkedin_url === 'string' ? raw.linkedin_url : undefined,
+      email: typeof raw.email === 'string' ? raw.email : undefined,
+      sort_order: typeof raw.sort_order === 'number' && Number.isFinite(raw.sort_order) ? raw.sort_order : 1,
+      visibility: vis,
+      created_at: String(raw.created_at || new Date().toISOString()),
+      updated_at: String(raw.updated_at || new Date().toISOString()),
+    };
+  }
+
+  private buildFirestoreFounderDoc(
+    founder: FounderProfile,
+    meta: { updatedBy: string; createdAt: unknown; updatedAt: unknown }
+  ): Record<string, unknown> {
+    const docObj: Record<string, unknown> = {
+      id: founder.id,
+      name: truncateUtf8(founder.name.trim(), 140),
+      designation: truncateUtf8(founder.designation.trim(), 160),
+      bio: truncateUtf8(founder.bio.trim(), 3000),
+      sort_order: Math.max(0, Math.min(1000, Math.round(founder.sort_order))),
+      visibility: founder.visibility === 'hidden' ? 'hidden' : 'public',
+      photo_position:
+        founder.photo_position === 'upper' || founder.photo_position === 'center'
+          ? founder.photo_position
+          : 'top',
+      created_at: founder.created_at.slice(0, 64),
+      updated_at: founder.updated_at.slice(0, 64),
+      updatedBy: meta.updatedBy,
+      createdAt: meta.createdAt,
+      updatedAt: meta.updatedAt,
+    };
+
+    if (founder.credentials !== undefined && founder.credentials.trim().length > 0) {
+      docObj.credentials = truncateUtf8(founder.credentials.trim(), 200);
+    }
+    if (founder.quote !== undefined && founder.quote.trim().length > 0) {
+      docObj.quote = truncateUtf8(founder.quote.trim(), 600);
+    }
+    if (founder.photo_url !== undefined) {
+      docObj.photo_url = this.sanitizeFounderPhotoUrl(founder.photo_url);
+    }
+    if (founder.photo_caption !== undefined && founder.photo_caption.trim().length > 0) {
+      docObj.photo_caption = truncateUtf8(founder.photo_caption.trim(), 240);
+    }
+    if (founder.linkedin_url !== undefined && founder.linkedin_url.trim().length > 0) {
+      docObj.linkedin_url = truncateUtf8(founder.linkedin_url.trim(), 300);
+    }
+    if (founder.email !== undefined && founder.email.trim().length > 0) {
+      docObj.email = truncateUtf8(founder.email.trim(), 254);
+    }
+
+    return docObj;
+  }
+
+  public async getFounders(includeHidden = false): Promise<FounderProfile[]> {
+    if (!includeHidden) {
+      const now = Date.now();
+      if (this.foundersCache && now - this.foundersCache.fetchedAt < ApiClient.CACHE_TTL_MS) {
+        return this.foundersCache.data;
+      }
+      if (this.foundersInFlight) {
+        return this.foundersInFlight;
+      }
+    }
+
+    const fetcher = async (): Promise<FounderProfile[]> => {
+      try {
+        const snap = includeHidden
+          ? await getDocs(collection(db, 'founders'))
+          : await getDocs(query(collection(db, 'founders'), where('visibility', '==', 'public')));
+
+        const list = snap.empty
+          ? DEFAULT_FOUNDERS.map((f) => ({ ...f }))
+          : snap.docs
+              .map((d) => this.normalizeFounderDoc(d.id, d.data() as Record<string, unknown>))
+              .sort((a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name));
+
+        if (!includeHidden) {
+          this.foundersCache = { data: list, fetchedAt: Date.now() };
+        }
+        return list;
+      } catch (err) {
+        console.warn('Unable to load founders from Firestore; using starter profile:', err);
+        return DEFAULT_FOUNDERS.map((f) => ({ ...f }));
+      } finally {
+        if (!includeHidden) {
+          this.foundersInFlight = null;
+        }
+      }
+    };
+
+    const promise = fetcher();
+    if (!includeHidden) {
+      this.foundersInFlight = promise;
+    }
+    return promise;
+  }
+
+  public async adminCreateFounder(
+    payload: {
+      name: string;
+      designation: string;
+      credentials?: string;
+      bio: string;
+      quote?: string;
+      photo_url?: string;
+      photo_caption?: string;
+      photo_position?: FounderPhotoPosition;
+      linkedin_url?: string;
+      email?: string;
+      sort_order?: number;
+      visibility?: 'public' | 'hidden';
+    },
+    admin: AdminUser
+  ): Promise<FounderProfile> {
+    this.requireSuperAdminAccess('managing Our Founders profiles');
+    const user = this.requireCloudUser();
+    const cleanName = String(payload.name || '').trim();
+    const cleanDesignation = String(payload.designation || '').trim();
+    const cleanBio = String(payload.bio || '').trim();
+
+    if (!cleanName) throw new Error('Founder name is required.');
+    if (!cleanDesignation) throw new Error('Founder designation is required.');
+    if (!cleanBio) throw new Error('Founder biography is required.');
+
+    const cleanPhoto = this.sanitizeFounderPhotoUrl(payload.photo_url);
+    const id = generateId('founder');
+    const nowIso = new Date().toISOString();
+
+    const record: FounderProfile = {
+      id,
+      name: cleanName,
+      designation: cleanDesignation,
+      credentials: payload.credentials?.trim() || undefined,
+      bio: cleanBio,
+      quote: payload.quote?.trim() || undefined,
+      photo_url: cleanPhoto,
+      photo_caption: payload.photo_caption?.trim() || undefined,
+      photo_position: payload.photo_position || 'top',
+      linkedin_url: payload.linkedin_url?.trim() || undefined,
+      email: payload.email?.trim() || undefined,
+      sort_order: typeof payload.sort_order === 'number' ? payload.sort_order : 1,
+      visibility: payload.visibility === 'hidden' ? 'hidden' : 'public',
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    const docPayload = this.buildFirestoreFounderDoc(record, {
+      updatedBy: user.uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    try {
+      await setDoc(doc(db, 'founders', id), docPayload);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `founders/${id}`);
+    }
+
+    await this.writeAuditLog({
+      actorName: admin?.full_name || user.displayName,
+      action: 'FOUNDER_CREATE',
+      entityType: 'founder',
+      entityId: id,
+      after: { name: record.name, designation: record.designation, visibility: record.visibility },
+    });
+
+    return record;
+  }
+
+  public async adminUpdateFounder(
+    founderId: string,
+    payload: {
+      name: string;
+      designation: string;
+      credentials?: string;
+      bio: string;
+      quote?: string;
+      photo_url?: string;
+      photo_caption?: string;
+      photo_position?: FounderPhotoPosition;
+      linkedin_url?: string;
+      email?: string;
+      sort_order?: number;
+      visibility?: 'public' | 'hidden';
+    },
+    admin: AdminUser
+  ): Promise<FounderProfile> {
+    this.requireSuperAdminAccess('updating Our Founders profiles');
+    const user = this.requireCloudUser();
+    const cleanName = String(payload.name || '').trim();
+    const cleanDesignation = String(payload.designation || '').trim();
+    const cleanBio = String(payload.bio || '').trim();
+
+    if (!cleanName) throw new Error('Founder name is required.');
+    if (!cleanDesignation) throw new Error('Founder designation is required.');
+    if (!cleanBio) throw new Error('Founder biography is required.');
+
+    const cleanPhoto = this.sanitizeFounderPhotoUrl(payload.photo_url);
+    const docRef = doc(db, 'founders', founderId);
+    let existingRaw: Record<string, unknown> | null = null;
+    try {
+      const snap = await getDoc(docRef);
+      if (snap.exists()) {
+        existingRaw = snap.data() as Record<string, unknown>;
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, `founders/${founderId}`);
+    }
+
+    const nowIso = new Date().toISOString();
+    const record: FounderProfile = {
+      id: founderId,
+      name: cleanName,
+      designation: cleanDesignation,
+      credentials: payload.credentials?.trim() || undefined,
+      bio: cleanBio,
+      quote: payload.quote?.trim() || undefined,
+      photo_url: cleanPhoto,
+      photo_caption: payload.photo_caption?.trim() || undefined,
+      photo_position: payload.photo_position || 'top',
+      linkedin_url: payload.linkedin_url?.trim() || undefined,
+      email: payload.email?.trim() || undefined,
+      sort_order:
+        typeof payload.sort_order === 'number'
+          ? payload.sort_order
+          : typeof existingRaw?.sort_order === 'number'
+          ? (existingRaw.sort_order as number)
+          : 1,
+      visibility: payload.visibility === 'hidden' ? 'hidden' : 'public',
+      created_at: String(existingRaw?.created_at || nowIso),
+      updated_at: nowIso,
+    };
+
+    const docPayload = this.buildFirestoreFounderDoc(record, {
+      updatedBy: user.uid,
+      createdAt: existingRaw?.createdAt || serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    try {
+      if (existingRaw) {
+        const updatePatch = buildUpdatePatch(existingRaw, docPayload, new Set(['id', 'created_at', 'createdAt']));
+        await updateDoc(docRef, updatePatch);
+      } else {
+        await setDoc(docRef, docPayload);
+      }
+    } catch (err) {
+      handleFirestoreError(
+        err,
+        existingRaw ? OperationType.UPDATE : OperationType.CREATE,
+        `founders/${founderId}`
+      );
+    }
+
+    await this.writeAuditLog({
+      actorName: admin?.full_name || user.displayName,
+      action: existingRaw ? 'FOUNDER_UPDATE' : 'FOUNDER_CREATE',
+      entityType: 'founder',
+      entityId: founderId,
+      after: { name: record.name, designation: record.designation, has_photo: Boolean(cleanPhoto) },
+    });
+
+    return record;
+  }
+
+  public async adminDeleteFounder(founderId: string, admin: AdminUser): Promise<void> {
+    this.requireSuperAdminAccess('deleting Our Founders profiles');
+    const user = this.requireCloudUser();
+    const docRef = doc(db, 'founders', founderId);
+    try {
+      const snap = await getDoc(docRef);
+      if (snap.exists()) {
+        await deleteDoc(docRef);
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `founders/${founderId}`);
+    }
+
+    await this.writeAuditLog({
+      actorName: admin?.full_name || user.displayName,
+      action: 'FOUNDER_DELETE',
+      entityType: 'founder',
+      entityId: founderId,
+      after: { deleted: true },
+    });
+  }
+
+  // =========================================================================
+  // RBAC ROLES & GRANULAR PERMISSIONS (Firestore /rbac_roles + Express fallback)
+  // =========================================================================
+
+  private normalizeRBACRoleDoc(id: string, raw: Record<string, unknown>): RBACRoleDefinition {
+    return {
+      id: String(raw.id || id),
+      name: String(raw.name || id).trim(),
+      description: typeof raw.description === 'string' ? raw.description : '',
+      is_system: raw.is_system === true,
+      is_super_admin: raw.is_super_admin === true || id === SUPER_ADMIN_ROLE_ID,
+      permissions: sanitizePermissionsMatrix(raw.permissions),
+      created_at: String(raw.created_at || new Date().toISOString()),
+      updated_at: String(raw.updated_at || new Date().toISOString()),
+    };
+  }
+
+  public async adminGetRBACRoles(): Promise<RBACRoleDefinition[]> {
+    const fbUser = auth.currentUser;
+    if (!fbUser || !fbUser.emailVerified) {
+      return this.requestJson<RBACRoleDefinition[]>('/api/admin/rbac/roles');
+    }
+
+    try {
+      const snap = await getDocs(collection(db, 'rbac_roles'));
+      const byId = new Map<string, RBACRoleDefinition>();
+      for (const def of cloneDefaultRBACRoles()) {
+        byId.set(def.id, def);
+      }
+      snap.docs.forEach((d) => {
+        const normalized = this.normalizeRBACRoleDoc(d.id, d.data() as Record<string, unknown>);
+        byId.set(normalized.id, normalized);
+      });
+      return Array.from(byId.values()).sort((a, b) => {
+        if (a.id === SUPER_ADMIN_ROLE_ID) return -1;
+        if (b.id === SUPER_ADMIN_ROLE_ID) return 1;
+        if (a.is_system !== b.is_system) return a.is_system ? -1 : 1;
+        return a.name.localeCompare(b.name);
+      });
+    } catch (err) {
+      console.warn('Unable to read rbac_roles from Firestore; using defaults:', err);
+      return cloneDefaultRBACRoles();
+    }
+  }
+
+  public async adminCreateRBACRole(
+    payload: {
+      name: string;
+      description?: string;
+      permissions: RBACPermissionsMatrix;
+    },
+    admin: AdminUser
+  ): Promise<RBACRoleDefinition> {
+    this.requireSuperAdminAccess('creating custom RBAC roles');
+    const fbUser = auth.currentUser;
+    if (!fbUser || !fbUser.emailVerified) {
+      return this.requestJson<RBACRoleDefinition>('/api/admin/rbac/roles', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+    }
+
+    const user = this.requireCloudUser();
+    const cleanName = String(payload.name || '').trim().slice(0, 80);
+    if (cleanName.length < 2) {
+      throw new Error('Role name must be at least 2 characters.');
+    }
+    const roleId = slugifyRoleId(cleanName);
+    if (roleId === SUPER_ADMIN_ROLE_ID || roleId === 'user') {
+      throw new Error('This role identifier is reserved.');
+    }
+
+    const docRef = doc(db, 'rbac_roles', roleId);
+    const existing = await getDoc(docRef);
+    if (existing.exists()) {
+      throw new Error(`A role with ID "${roleId}" already exists.`);
+    }
+
+    const nowIso = new Date().toISOString();
+    const cleanPerms = sanitizePermissionsMatrix(payload.permissions);
+    const record: RBACRoleDefinition = {
+      id: roleId,
+      name: cleanName,
+      description: String(payload.description || '').trim().slice(0, 320),
+      is_system: false,
+      is_super_admin: false,
+      permissions: cleanPerms,
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    try {
+      await setDoc(docRef, {
+        ...record,
+        updatedBy: user.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `rbac_roles/${roleId}`);
+    }
+
+    await this.writeAuditLog({
+      actorName: admin?.full_name || user.displayName,
+      action: 'RBAC_ROLE_CREATE',
+      entityType: 'rbac_role',
+      entityId: roleId,
+      after: { name: record.name, permissions: record.permissions },
+    });
+
+    return record;
+  }
+
+  public async adminUpdateRBACRole(
+    roleId: string,
+    payload: {
+      name: string;
+      description?: string;
+      permissions: RBACPermissionsMatrix;
+    },
+    admin: AdminUser
+  ): Promise<RBACRoleDefinition> {
+    this.requireSuperAdminAccess('updating RBAC role permissions');
+    if (roleId === SUPER_ADMIN_ROLE_ID) {
+      throw new Error('Super Admin role permissions are locked to complete system access.');
+    }
+
+    const fbUser = auth.currentUser;
+    if (!fbUser || !fbUser.emailVerified) {
+      return this.requestJson<RBACRoleDefinition>(`/api/admin/rbac/roles/${encodeURIComponent(roleId)}`, {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      });
+    }
+
+    const user = this.requireCloudUser();
+    const cleanName = String(payload.name || '').trim().slice(0, 80);
+    if (cleanName.length < 2) {
+      throw new Error('Role name must be at least 2 characters.');
+    }
+
+    const docRef = doc(db, 'rbac_roles', roleId);
+    let existingRaw: Record<string, unknown> | null = null;
+    try {
+      const snap = await getDoc(docRef);
+      if (snap.exists()) {
+        existingRaw = snap.data() as Record<string, unknown>;
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, `rbac_roles/${roleId}`);
+    }
+
+    const builtInDef = cloneDefaultRBACRoles().find((r) => r.id === roleId);
+    const nowIso = new Date().toISOString();
+    const cleanPerms = sanitizePermissionsMatrix(payload.permissions);
+
+    const record: RBACRoleDefinition = {
+      id: roleId,
+      name: cleanName,
+      description: String(payload.description || '').trim().slice(0, 320),
+      is_system: Boolean(existingRaw?.is_system ?? builtInDef?.is_system ?? false),
+      is_super_admin: false,
+      permissions: cleanPerms,
+      created_at: String(existingRaw?.created_at || builtInDef?.created_at || nowIso),
+      updated_at: nowIso,
+    };
+
+    const docPayload: Record<string, unknown> = {
+      ...record,
+      updatedBy: user.uid,
+      createdAt: existingRaw?.createdAt || serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+
+    try {
+      if (existingRaw) {
+        const updatePatch = buildUpdatePatch(
+          existingRaw,
+          docPayload,
+          new Set(['id', 'is_system', 'is_super_admin', 'created_at', 'createdAt'])
+        );
+        await updateDoc(docRef, updatePatch);
+      } else {
+        await setDoc(docRef, docPayload);
+      }
+    } catch (err) {
+      handleFirestoreError(
+        err,
+        existingRaw ? OperationType.UPDATE : OperationType.CREATE,
+        `rbac_roles/${roleId}`
+      );
+    }
+
+    await this.writeAuditLog({
+      actorName: admin?.full_name || user.displayName,
+      action: 'RBAC_ROLE_UPDATE',
+      entityType: 'rbac_role',
+      entityId: roleId,
+      after: { name: record.name, permissions: record.permissions },
+    });
+
+    return record;
+  }
+
+  public async adminDeleteRBACRole(roleId: string, admin: AdminUser): Promise<void> {
+    this.requireSuperAdminAccess('deleting custom RBAC roles');
+    if (roleId === SUPER_ADMIN_ROLE_ID) {
+      throw new Error('Super Admin role cannot be deleted.');
+    }
+
+    const fbUser = auth.currentUser;
+    if (!fbUser || !fbUser.emailVerified) {
+      await this.requestJson(`/api/admin/rbac/roles/${encodeURIComponent(roleId)}`, {
+        method: 'DELETE',
+      });
+      return;
+    }
+
+    const user = this.requireCloudUser();
+    const employees = await this.adminGetEmployees();
+    const assignedCount = employees.filter((e) => e.role_id === roleId).length;
+    if (assignedCount > 0) {
+      throw new Error(
+        `Cannot delete this role because ${assignedCount} employee(s) are currently assigned to it. Reassign them first.`
+      );
+    }
+
+    const docRef = doc(db, 'rbac_roles', roleId);
+    try {
+      const snap = await getDoc(docRef);
+      if (snap.exists()) {
+        if (snap.data().is_system === true) {
+          throw new Error('Built-in system roles cannot be deleted.');
+        }
+        await deleteDoc(docRef);
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('Built-in system roles')) throw err;
+      handleFirestoreError(err, OperationType.DELETE, `rbac_roles/${roleId}`);
+    }
+
+    await this.writeAuditLog({
+      actorName: admin?.full_name || user.displayName,
+      action: 'RBAC_ROLE_DELETE',
+      entityType: 'rbac_role',
+      entityId: roleId,
+      after: { deleted: true },
+    });
+  }
+
+  // =========================================================================
+  // EMPLOYEE ACCOUNTS (Firestore /employees + Express fallback)
+  // =========================================================================
+
+  private normalizeEmployeeDoc(id: string, raw: Record<string, unknown>): EmployeeAccount {
+    return {
+      id: String(raw.id || id),
+      email: String(raw.email || '').trim().toLowerCase(),
+      full_name: String(raw.full_name || '').trim(),
+      department: typeof raw.department === 'string' ? raw.department : '',
+      role_id: String(raw.role_id || 'viewer'),
+      status: raw.status === 'inactive' ? 'inactive' : 'active',
+      notes: typeof raw.notes === 'string' ? raw.notes : '',
+      added_by: typeof raw.added_by === 'string' ? raw.added_by : '',
+      uid: typeof raw.uid === 'string' ? raw.uid : undefined,
+      created_at: String(raw.created_at || new Date().toISOString()),
+      updated_at: String(raw.updated_at || new Date().toISOString()),
+    };
+  }
+
+  public async adminGetEmployees(): Promise<EmployeeAccount[]> {
+    this.requireStaffPermission('employees', 'view');
+    const fbUser = auth.currentUser;
+    if (!fbUser || !fbUser.emailVerified) {
+      return this.requestJson<EmployeeAccount[]>('/api/admin/rbac/employees');
+    }
+
+    const list: EmployeeAccount[] = [];
+    const seenKeys = new Set<string>();
+    try {
+      const snap = await getDocs(collection(db, 'employees'));
+      snap.docs.forEach((d) => {
+        const emp = this.normalizeEmployeeDoc(d.id, d.data() as Record<string, unknown>);
+        seenKeys.add(emp.id);
+        list.push(emp);
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.LIST, 'employees');
+    }
+
+    // Ensure Primary Super Admin always appears at top of roster
+    const primaryKey = toEmployeeKey(BOOTSTRAP_ADMIN_EMAIL);
+    if (!seenKeys.has(primaryKey)) {
+      list.unshift({
+        id: primaryKey,
+        email: BOOTSTRAP_ADMIN_EMAIL,
+        full_name: 'Primary Super Admin',
+        department: 'Executive & Governance',
+        role_id: SUPER_ADMIN_ROLE_ID,
+        status: 'active',
+        notes: 'Primary platform owner with permanent Super Admin access.',
+        added_by: 'System Owner',
+        created_at: '2026-01-01T00:00:00.000Z',
+        updated_at: '2026-01-01T00:00:00.000Z',
+      });
+    }
+
+    return list.sort((a, b) => {
+      if (a.email === BOOTSTRAP_ADMIN_EMAIL) return -1;
+      if (b.email === BOOTSTRAP_ADMIN_EMAIL) return 1;
+      if (a.status !== b.status) return a.status === 'active' ? -1 : 1;
+      return a.full_name.localeCompare(b.full_name);
+    });
+  }
+
+  public async adminCreateEmployee(
+    payload: {
+      email: string;
+      full_name: string;
+      department?: string;
+      role_id: string;
+      status?: EmployeeStatus;
+      notes?: string;
+    },
+    admin: AdminUser
+  ): Promise<EmployeeAccount> {
+    if (
+      !hasPermission(this.currentAccess, 'employees', 'create') &&
+      !hasPermission(this.currentAccess, 'employees', 'manage')
+    ) {
+      throw new Error('You do not have permission to create employee accounts.');
+    }
+    if (payload.role_id === SUPER_ADMIN_ROLE_ID && !this.currentAccess.isSuperAdmin) {
+      throw new Error('Only Super Admin can assign Super Admin privileges.');
+    }
+
+    const fbUser = auth.currentUser;
+    if (!fbUser || !fbUser.emailVerified) {
+      return this.requestJson<EmployeeAccount>('/api/admin/rbac/employees', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+    }
+
+    const user = this.requireCloudUser();
+    const cleanEmail = String(payload.email || '').trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      throw new Error('Please enter a valid employee email address.');
+    }
+    if (cleanEmail === BOOTSTRAP_ADMIN_EMAIL) {
+      throw new Error('Primary Super Admin is already permanently authorized.');
+    }
+    if (cleanEmail === user.email) {
+      throw new Error('You cannot modify your own employee privileges.');
+    }
+
+    const cleanName = String(payload.full_name || '').trim().slice(0, 120);
+    if (cleanName.length < 2) {
+      throw new Error('Employee full name must be at least 2 characters.');
+    }
+
+    const empKey = toEmployeeKey(cleanEmail);
+    const docRef = doc(db, 'employees', empKey);
+    const existingSnap = await getDoc(docRef);
+    if (existingSnap.exists()) {
+      throw new Error(`An employee account for ${cleanEmail} already exists.`);
+    }
+
+    const nowIso = new Date().toISOString();
+    const record: EmployeeAccount = {
+      id: empKey,
+      email: cleanEmail,
+      full_name: cleanName,
+      department: String(payload.department || '').trim().slice(0, 100),
+      role_id: String(payload.role_id || 'viewer').trim(),
+      status: payload.status === 'inactive' ? 'inactive' : 'active',
+      notes: String(payload.notes || '').trim().slice(0, 500),
+      added_by: (admin?.full_name || user.displayName || user.email).slice(0, 120),
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    try {
+      await setDoc(docRef, {
+        ...record,
+        updatedBy: user.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `employees/${empKey}`);
+    }
+
+    await this.writeAuditLog({
+      actorName: admin?.full_name || user.displayName,
+      action: 'EMPLOYEE_CREATE',
+      entityType: 'employee',
+      entityId: empKey,
+      after: { email: record.email, full_name: record.full_name, role_id: record.role_id, status: record.status },
+    });
+
+    return record;
+  }
+
+  public async adminUpdateEmployee(
+    employeeId: string,
+    payload: {
+      full_name: string;
+      department?: string;
+      role_id: string;
+      status: EmployeeStatus;
+      notes?: string;
+    },
+    admin: AdminUser
+  ): Promise<EmployeeAccount> {
+    if (
+      !hasPermission(this.currentAccess, 'employees', 'edit') &&
+      !hasPermission(this.currentAccess, 'employees', 'manage')
+    ) {
+      throw new Error('You do not have permission to edit employee accounts.');
+    }
+    if (payload.role_id === SUPER_ADMIN_ROLE_ID && !this.currentAccess.isSuperAdmin) {
+      throw new Error('Only Super Admin can assign Super Admin privileges.');
+    }
+
+    const fbUser = auth.currentUser;
+    if (!fbUser || !fbUser.emailVerified) {
+      return this.requestJson<EmployeeAccount>(`/api/admin/rbac/employees/${encodeURIComponent(employeeId)}`, {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      });
+    }
+
+    const user = this.requireCloudUser();
+    if (employeeId === toEmployeeKey(BOOTSTRAP_ADMIN_EMAIL)) {
+      throw new Error('Primary Super Admin account cannot be modified or deactivated.');
+    }
+    if (employeeId === toEmployeeKey(user.email)) {
+      throw new Error('You cannot modify or elevate your own employee permissions.');
+    }
+
+    const docRef = doc(db, 'employees', employeeId);
+    const snap = await getDoc(docRef);
+    if (!snap.exists()) {
+      throw new Error('Employee account not found.');
+    }
+    const existingRaw = snap.data() as Record<string, unknown>;
+    if (existingRaw.role_id === SUPER_ADMIN_ROLE_ID && !this.currentAccess.isSuperAdmin) {
+      throw new Error('Only Super Admin can modify another Super Admin account.');
+    }
+
+    const cleanName = String(payload.full_name || '').trim().slice(0, 120);
+    if (cleanName.length < 2) {
+      throw new Error('Employee full name must be at least 2 characters.');
+    }
+
+    const nowIso = new Date().toISOString();
+    const record: EmployeeAccount = {
+      id: employeeId,
+      email: String(existingRaw.email || '').trim().toLowerCase(),
+      full_name: cleanName,
+      department: String(payload.department || '').trim().slice(0, 100),
+      role_id: String(payload.role_id || existingRaw.role_id || 'viewer').trim(),
+      status: payload.status === 'inactive' ? 'inactive' : 'active',
+      notes: String(payload.notes || '').trim().slice(0, 500),
+      added_by: String(existingRaw.added_by || ''),
+      uid: typeof existingRaw.uid === 'string' ? existingRaw.uid : undefined,
+      created_at: String(existingRaw.created_at || nowIso),
+      updated_at: nowIso,
+    };
+
+    const docPayload: Record<string, unknown> = {
+      ...record,
+      updatedBy: user.uid,
+      createdAt: existingRaw.createdAt || serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (!docPayload.uid) {
+      delete docPayload.uid;
+    }
+
+    try {
+      const updatePatch = buildUpdatePatch(
+        existingRaw,
+        docPayload,
+        new Set(['id', 'email', 'created_at', 'createdAt'])
+      );
+      await updateDoc(docRef, updatePatch);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `employees/${employeeId}`);
+    }
+
+    await this.writeAuditLog({
+      actorName: admin?.full_name || user.displayName,
+      action: 'EMPLOYEE_UPDATE',
+      entityType: 'employee',
+      entityId: employeeId,
+      before: { role_id: existingRaw.role_id, status: existingRaw.status },
+      after: { email: record.email, role_id: record.role_id, status: record.status },
+    });
+
+    return record;
+  }
+
+  public async adminDeleteEmployee(employeeId: string, admin: AdminUser): Promise<void> {
+    if (
+      !hasPermission(this.currentAccess, 'employees', 'delete') &&
+      !hasPermission(this.currentAccess, 'employees', 'manage')
+    ) {
+      throw new Error('You do not have permission to delete employee accounts.');
+    }
+
+    const fbUser = auth.currentUser;
+    if (!fbUser || !fbUser.emailVerified) {
+      await this.requestJson(`/api/admin/rbac/employees/${encodeURIComponent(employeeId)}`, {
+        method: 'DELETE',
+      });
+      return;
+    }
+
+    const user = this.requireCloudUser();
+    if (employeeId === toEmployeeKey(BOOTSTRAP_ADMIN_EMAIL)) {
+      throw new Error('Primary Super Admin account cannot be removed.');
+    }
+    if (employeeId === toEmployeeKey(user.email)) {
+      throw new Error('You cannot delete your own employee account.');
+    }
+
+    const docRef = doc(db, 'employees', employeeId);
+    const snap = await getDoc(docRef);
+    let removedEmail = employeeId;
+    if (snap.exists()) {
+      const data = snap.data() as Record<string, unknown>;
+      if (data.role_id === SUPER_ADMIN_ROLE_ID && !this.currentAccess.isSuperAdmin) {
+        throw new Error('Only Super Admin can remove a Super Admin account.');
+      }
+      removedEmail = String(data.email || employeeId);
+      try {
+        await deleteDoc(docRef);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.DELETE, `employees/${employeeId}`);
+      }
+    }
+
+    await this.writeAuditLog({
+      actorName: admin?.full_name || user.displayName,
+      action: 'EMPLOYEE_DELETE',
+      entityType: 'employee',
+      entityId: employeeId,
+      after: { email: removedEmail, deleted: true },
+    });
+  }
+
+  // =========================================================================
+  // EDITORIAL ARTICLES & SEO CONTENT (Firestore /articles + Express fallback)
+  // =========================================================================
+
+  private normalizeArticleDoc(id: string, raw: Record<string, unknown>): EditorialArticle {
+    const status: ArticleStatus =
+      raw.status === 'published' || raw.status === 'in_review' ? raw.status : 'draft';
+    const approval: ArticleApprovalStatus =
+      raw.approval_status === 'approved' || raw.approval_status === 'rejected'
+        ? raw.approval_status
+        : 'pending';
+    const cat = raw.category;
+    const category =
+      cat === 'ipo_review' || cat === 'research' || cat === 'market_update' || cat === 'seo_guide'
+        ? cat
+        : 'research';
+
+    return {
+      id: String(raw.id || id),
+      title: String(raw.title || '').trim(),
+      slug: String(raw.slug || id),
+      category,
+      summary: typeof raw.summary === 'string' ? raw.summary : '',
+      content: typeof raw.content === 'string' ? raw.content : '',
+      seo_title: typeof raw.seo_title === 'string' ? raw.seo_title : '',
+      seo_description: typeof raw.seo_description === 'string' ? raw.seo_description : '',
+      seo_keywords: typeof raw.seo_keywords === 'string' ? raw.seo_keywords : '',
+      related_ipo_slug: typeof raw.related_ipo_slug === 'string' ? raw.related_ipo_slug : '',
+      status,
+      approval_status: approval,
+      author_id: String(raw.author_id || ''),
+      author_name: String(raw.author_name || 'Editorial Team'),
+      approved_by: typeof raw.approved_by === 'string' ? raw.approved_by : undefined,
+      published_at: typeof raw.published_at === 'string' ? raw.published_at : undefined,
+      created_at: String(raw.created_at || new Date().toISOString()),
+      updated_at: String(raw.updated_at || new Date().toISOString()),
+    };
+  }
+
+  public async adminGetArticles(): Promise<EditorialArticle[]> {
+    if (
+      !hasPermission(this.currentAccess, 'articles', 'view') &&
+      !hasPermission(this.currentAccess, 'seo', 'view')
+    ) {
+      throw new Error('You do not have permission to view articles or SEO metadata.');
+    }
+
+    const fbUser = auth.currentUser;
+    if (!fbUser || !fbUser.emailVerified) {
+      return this.requestJson<EditorialArticle[]>('/api/admin/articles');
+    }
+
+    try {
+      const snap = await getDocs(collection(db, 'articles'));
+      return snap.docs
+        .map((d) => this.normalizeArticleDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime());
+    } catch (err) {
+      handleFirestoreError(err, OperationType.LIST, 'articles');
+      return [];
+    }
+  }
+
+  public async adminCreateArticle(
+    payload: {
+      title: string;
+      slug?: string;
+      category: EditorialArticle['category'];
+      summary?: string;
+      content: string;
+      seo_title?: string;
+      seo_description?: string;
+      seo_keywords?: string;
+      related_ipo_slug?: string;
+      status?: ArticleStatus;
+    },
+    admin: AdminUser
+  ): Promise<EditorialArticle> {
+    this.requireStaffPermission('articles', 'create');
+    const requestedStatus: ArticleStatus =
+      payload.status === 'published'
+        ? 'published'
+        : payload.status === 'in_review'
+        ? 'in_review'
+        : 'draft';
+    if (requestedStatus === 'published') {
+      this.requireStaffPermission('articles', 'publish');
+    }
+
+    const fbUser = auth.currentUser;
+    if (!fbUser || !fbUser.emailVerified) {
+      return this.requestJson<EditorialArticle>('/api/admin/articles', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+    }
+
+    const user = this.requireCloudUser();
+    const title = String(payload.title || '').trim().slice(0, 220);
+    const content = String(payload.content || '').trim().slice(0, 20000);
+    if (title.length < 3 || content.length < 10) {
+      throw new Error('Article title (min 3 characters) and body (min 10 characters) are required.');
+    }
+
+    const id = generateId('art');
+    const nowIso = new Date().toISOString();
+    const slug = makeSafeSlug(payload.slug?.trim() || title, 'article').slice(0, 120);
+
+    const record: EditorialArticle = {
+      id,
+      title,
+      slug,
+      category: payload.category || 'research',
+      summary: String(payload.summary || '').trim().slice(0, 600),
+      content,
+      seo_title: String(payload.seo_title || '').trim().slice(0, 160),
+      seo_description: String(payload.seo_description || '').trim().slice(0, 320),
+      seo_keywords: String(payload.seo_keywords || '').trim().slice(0, 400),
+      related_ipo_slug: String(payload.related_ipo_slug || '').trim().slice(0, 120),
+      status: requestedStatus,
+      approval_status:
+        requestedStatus === 'published' && hasPermission(this.currentAccess, 'articles', 'approve')
+          ? 'approved'
+          : 'pending',
+      author_id: user.uid,
+      author_name: (admin?.full_name || user.displayName).slice(0, 120),
+      published_at: requestedStatus === 'published' ? nowIso : undefined,
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    const docPayload: Record<string, unknown> = {
+      ...record,
+      updatedBy: user.uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (!docPayload.published_at) delete docPayload.published_at;
+    if (!docPayload.approved_by) delete docPayload.approved_by;
+
+    try {
+      await setDoc(doc(db, 'articles', id), docPayload);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `articles/${id}`);
+    }
+
+    await this.writeAuditLog({
+      actorName: admin?.full_name || user.displayName,
+      action: 'ARTICLE_CREATE',
+      entityType: 'article',
+      entityId: id,
+      after: { title: record.title, status: record.status },
+    });
+
+    return record;
+  }
+
+  public async adminUpdateArticle(
+    articleId: string,
+    payload: Partial<{
+      title: string;
+      slug: string;
+      category: EditorialArticle['category'];
+      summary: string;
+      content: string;
+      seo_title: string;
+      seo_description: string;
+      seo_keywords: string;
+      related_ipo_slug: string;
+      status: ArticleStatus;
+      approval_status: ArticleApprovalStatus;
+    }>,
+    admin: AdminUser
+  ): Promise<EditorialArticle> {
+    const canEdit = hasPermission(this.currentAccess, 'articles', 'edit');
+    const canPublish = hasPermission(this.currentAccess, 'articles', 'publish');
+    const canApprove = hasPermission(this.currentAccess, 'articles', 'approve');
+    const canSeo = hasPermission(this.currentAccess, 'seo', 'edit');
+
+    if (!canEdit && !canPublish && !canApprove && !canSeo) {
+      throw new Error('You do not have permission to modify articles or SEO metadata.');
+    }
+
+    const fbUser = auth.currentUser;
+    if (!fbUser || !fbUser.emailVerified) {
+      return this.requestJson<EditorialArticle>(`/api/admin/articles/${encodeURIComponent(articleId)}`, {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      });
+    }
+
+    const user = this.requireCloudUser();
+    const docRef = doc(db, 'articles', articleId);
+    const snap = await getDoc(docRef);
+    if (!snap.exists()) {
+      throw new Error('Article not found.');
+    }
+    const existingRaw = snap.data() as Record<string, unknown>;
+    const existing = this.normalizeArticleDoc(articleId, existingRaw);
+
+    if (payload.status === 'published' && existing.status !== 'published' && !canPublish) {
+      throw new Error('Your role does not have permission to publish articles.');
+    }
+    if (
+      payload.approval_status &&
+      payload.approval_status !== existing.approval_status &&
+      !canApprove
+    ) {
+      throw new Error('Your role does not have permission to approve or reject articles.');
+    }
+
+    const nowIso = new Date().toISOString();
+    const nextStatus = payload.status || existing.status;
+    const nextApproval = payload.approval_status || existing.approval_status;
+
+    const record: EditorialArticle = {
+      ...existing,
+      title: canEdit && payload.title ? payload.title.trim().slice(0, 220) : existing.title,
+      slug:
+        canEdit && payload.slug
+          ? makeSafeSlug(payload.slug.trim(), existing.slug).slice(0, 120)
+          : existing.slug,
+      category: canEdit && payload.category ? payload.category : existing.category,
+      summary:
+        canEdit && payload.summary !== undefined
+          ? payload.summary.trim().slice(0, 600)
+          : existing.summary,
+      content:
+        canEdit && payload.content ? payload.content.trim().slice(0, 20000) : existing.content,
+      seo_title:
+        (canSeo || canEdit) && payload.seo_title !== undefined
+          ? payload.seo_title.trim().slice(0, 160)
+          : existing.seo_title,
+      seo_description:
+        (canSeo || canEdit) && payload.seo_description !== undefined
+          ? payload.seo_description.trim().slice(0, 320)
+          : existing.seo_description,
+      seo_keywords:
+        (canSeo || canEdit) && payload.seo_keywords !== undefined
+          ? payload.seo_keywords.trim().slice(0, 400)
+          : existing.seo_keywords,
+      related_ipo_slug:
+        (canSeo || canEdit) && payload.related_ipo_slug !== undefined
+          ? payload.related_ipo_slug.trim().slice(0, 120)
+          : existing.related_ipo_slug,
+      status: nextStatus,
+      approval_status: nextApproval,
+      approved_by:
+        nextApproval === 'approved' ? (admin?.full_name || user.displayName) : existing.approved_by,
+      published_at:
+        nextStatus === 'published' && !existing.published_at ? nowIso : existing.published_at,
+      updated_at: nowIso,
+    };
+
+    const docPayload: Record<string, unknown> = {
+      ...record,
+      updatedBy: user.uid,
+      createdAt: existingRaw.createdAt || serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (!docPayload.published_at) delete docPayload.published_at;
+    if (!docPayload.approved_by) delete docPayload.approved_by;
+
+    try {
+      const updatePatch = buildUpdatePatch(
+        existingRaw,
+        docPayload,
+        new Set(['id', 'author_id', 'created_at', 'createdAt'])
+      );
+      await updateDoc(docRef, updatePatch);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `articles/${articleId}`);
+    }
+
+    await this.writeAuditLog({
+      actorName: admin?.full_name || user.displayName,
+      action: 'ARTICLE_UPDATE',
+      entityType: 'article',
+      entityId: articleId,
+      after: { title: record.title, status: record.status, approval_status: record.approval_status },
+    });
+
+    return record;
+  }
+
+  public async adminDeleteArticle(articleId: string, admin: AdminUser): Promise<void> {
+    this.requireStaffPermission('articles', 'delete');
+    const fbUser = auth.currentUser;
+    if (!fbUser || !fbUser.emailVerified) {
+      await this.requestJson(`/api/admin/articles/${encodeURIComponent(articleId)}`, {
+        method: 'DELETE',
+      });
+      return;
+    }
+
+    const user = this.requireCloudUser();
+    try {
+      await deleteDoc(doc(db, 'articles', articleId));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `articles/${articleId}`);
+    }
+
+    await this.writeAuditLog({
+      actorName: admin?.full_name || user.displayName,
+      action: 'ARTICLE_DELETE',
+      entityType: 'article',
+      entityId: articleId,
+      after: { deleted: true },
+    });
+  }
+
+  // =========================================================================
+  // VISITOR & ACTIVITY ANALYTICS (Firestore /visitor_events + Express fallback)
+  // =========================================================================
+
+  public async adminGetVisitorAnalytics(
+    range: AnalyticsTimeRange = '30d'
+  ): Promise<{ events: VisitorEvent[]; summary: VisitorAnalyticsSummary }> {
+    this.requireStaffPermission('reports', 'view');
+
+    const byId = new Map<string, VisitorEvent>();
+    const fbUser = auth.currentUser;
+
+    // 1. Read durable events from Cloud Firestore when signed in with verified Firebase Auth
+    if (fbUser && fbUser.emailVerified) {
+      try {
+        const q = query(
+          collection(db, 'visitor_events'),
+          orderBy('createdAt', 'desc'),
+          limit(1500)
+        );
+        const snap = await getDocs(q);
+        for (const docSnap of snap.docs) {
+          const raw = docSnap.data() as Record<string, unknown>;
+          const parsed = sanitizeVisitorEventInput({
+            ...raw,
+            id: docSnap.id,
+            created_at:
+              typeof raw.created_at === 'string' && raw.created_at
+                ? raw.created_at
+                : raw.createdAt && typeof (raw.createdAt as { toDate?: () => Date }).toDate === 'function'
+                ? (raw.createdAt as { toDate: () => Date }).toDate().toISOString()
+                : new Date().toISOString(),
+          });
+          if (parsed) {
+            byId.set(parsed.id, parsed);
+          }
+        }
+      } catch (err) {
+        // If Firestore list fails for any reason, log and try Express endpoint below
+        console.warn('Firestore visitor_events query warning:', err);
+      }
+
+      // Also merge any live Express server-side events (best-effort)
+      try {
+        const idToken = await fbUser.getIdToken();
+        const resp = await fetch(`/api/admin/analytics?range=${encodeURIComponent(range)}&limit=500`, {
+          headers: { Authorization: `Bearer ${idToken}` },
+        });
+        if (resp.ok) {
+          const json = (await resp.json().catch(() => null)) as {
+            success?: boolean;
+            data?: { events?: VisitorEvent[] };
+          } | null;
+          if (json?.success && Array.isArray(json.data?.events)) {
+            for (const ev of json.data.events) {
+              if (ev?.id && !byId.has(ev.id)) {
+                byId.set(ev.id, ev);
+              }
+            }
+          }
+        }
+      } catch {
+        // Ignore if Express server not reachable or offline
+      }
+
+      const merged = filterEventsByRange(Array.from(byId.values()), range).sort(
+        (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)
+      );
+      return {
+        events: merged,
+        summary: computeVisitorAnalyticsSummary(merged, 'all'),
+      };
+    }
+
+    // 2. Express session mode
+    const data = await this.requestJson<{
+      events: VisitorEvent[];
+      summary: VisitorAnalyticsSummary;
+    }>(`/api/admin/analytics?range=${encodeURIComponent(range)}&limit=1000`);
+    return {
+      events: Array.isArray(data.events) ? data.events : [],
+      summary: data.summary || computeVisitorAnalyticsSummary([], range),
+    };
   }
 }
 

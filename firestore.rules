@@ -9,7 +9,7 @@ service cloud.firestore {
     }
 
     // ---------------------------------------------------------
-    // Global Hardened Primitives
+    // Global Hardened Identity & RBAC Primitives
     // ---------------------------------------------------------
     function isSignedIn() {
       return request.auth != null;
@@ -23,6 +23,10 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function userEmailKey() {
+      return request.auth.token.email.lower().replace('[^a-z0-9]', '_');
+    }
+
     // Bootstrapped owner email ALWAYS requires email_verified == true to prevent spoofing
     function isBootstrapAdmin() {
       return isVerified() &&
@@ -30,23 +34,111 @@ service cloud.firestore {
         request.auth.token.email.lower() == 'milanpatadia8@gmail.com';
     }
 
+    function hasEmployeeDoc() {
+      return isVerified() &&
+        request.auth.token.email is string &&
+        exists(/databases/$(database)/documents/employees/$(userEmailKey()));
+    }
+
+    function getEmployeeDoc() {
+      return get(/databases/$(database)/documents/employees/$(userEmailKey())).data;
+    }
+
+    function isActiveEmployee() {
+      return hasEmployeeDoc() && getEmployeeDoc().status == 'active';
+    }
+
+    function isDeactivatedEmployee() {
+      return hasEmployeeDoc() && getEmployeeDoc().status != 'active';
+    }
+
     function isAuthorizedAdminByEmail() {
       return isVerified() &&
         request.auth.token.email is string &&
-        exists(/databases/$(database)/documents/authorized_admins/$(request.auth.token.email.lower().replace('[^a-z0-9]', '_')));
+        exists(/databases/$(database)/documents/authorized_admins/$(userEmailKey()));
     }
 
-    // Admin is either verified bootstrap owner, explicitly registered in /admins/{uid}, or pre-authorized in /authorized_admins/{emailKey}
-    function isAdmin() {
+    // Super Admin: Bootstrapped owner OR active employee explicitly assigned super_admin role
+    function isSuperAdmin() {
       return isVerified() && (
         isBootstrapAdmin() ||
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
-        isAuthorizedAdminByEmail()
+        (isActiveEmployee() && getEmployeeDoc().role_id == 'super_admin')
+      );
+    }
+
+    // Legacy Admin compatibility (non-Super Admin) when no explicit employee record exists yet
+    function isLegacyAdmin() {
+      return isVerified() &&
+        !isDeactivatedEmployee() &&
+        !hasEmployeeDoc() && (
+          exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+          isAuthorizedAdminByEmail()
+        );
+    }
+
+    // Any active staff member (Super Admin, active RBAC employee, or legacy non-deactivated admin)
+    function isActiveStaff() {
+      return isSuperAdmin() || isActiveEmployee() || isLegacyAdmin();
+    }
+
+    // Built-in default permission fallback if /rbac_roles/{roleId} document is not yet materialized
+    function hasBuiltInFallbackPerm(roleId, module, action) {
+      return roleId == 'super_admin' ||
+        (roleId == 'admin' && (
+          module in ['ipo_management', 'ipo_analysis', 'subscription_data', 'articles'] ||
+          (module == 'employees' && action in ['view', 'create', 'edit', 'approve', 'manage']) ||
+          (module == 'website_settings' && action in ['view', 'edit']) ||
+          (module == 'seo' && action in ['view', 'create', 'edit', 'publish', 'approve']) ||
+          (module == 'reports' && action in ['view', 'create', 'edit', 'approve', 'manage'])
+        )) ||
+        (roleId == 'ipo_manager' && (
+          module == 'ipo_management' ||
+          (module == 'subscription_data' && action in ['view', 'create', 'edit', 'publish']) ||
+          (module in ['ipo_analysis', 'articles', 'reports'] && action == 'view')
+        )) ||
+        (roleId == 'research_analyst' && (
+          (module == 'ipo_analysis' && action in ['view', 'create', 'edit', 'publish']) ||
+          (module == 'subscription_data' && action in ['view', 'create', 'edit']) ||
+          (module == 'articles' && action in ['view', 'create', 'edit']) ||
+          (module in ['ipo_management', 'reports'] && action == 'view')
+        )) ||
+        (roleId == 'content_manager' && (
+          module == 'articles' ||
+          (module == 'seo' && action in ['view', 'edit']) ||
+          (module in ['ipo_management', 'ipo_analysis'] && action == 'view')
+        )) ||
+        (roleId == 'marketing_manager' && (
+          (module == 'seo' && action in ['view', 'create', 'edit', 'publish', 'approve', 'manage']) ||
+          (module == 'articles' && action in ['view', 'create', 'edit', 'publish']) ||
+          (module in ['ipo_management', 'ipo_analysis', 'reports'] && action == 'view')
+        )) ||
+        (roleId == 'viewer' && action == 'view' && module in ['ipo_management', 'ipo_analysis', 'subscription_data', 'articles', 'reports']);
+    }
+
+    function hasRoleDocPerm(roleId, module, action) {
+      let roleDoc = get(/databases/$(database)/documents/rbac_roles/$(roleId)).data;
+      return roleDoc.is_super_admin == true ||
+        (module in roleDoc.permissions && action in roleDoc.permissions[module] && roleDoc.permissions[module][action] == true);
+    }
+
+    function hasPerm(module, action) {
+      return isSuperAdmin() || (
+        isActiveEmployee() && (
+          exists(/databases/$(database)/documents/rbac_roles/$(getEmployeeDoc().role_id))
+            ? hasRoleDocPerm(getEmployeeDoc().role_id, module, action)
+            : hasBuiltInFallbackPerm(getEmployeeDoc().role_id, module, action)
+        )
+      ) || (
+        isLegacyAdmin() && hasBuiltInFallbackPerm('admin', module, action)
       );
     }
 
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidRoleId(id) {
+      return id is string && id.size() >= 2 && id.size() <= 64 && id.matches('^[a-z0-9_\\-]+$');
     }
 
     function incoming() {
@@ -66,7 +158,7 @@ service cloud.firestore {
     }
 
     // ---------------------------------------------------------
-    // Validation Blueprints (Optimized to stay well below 1,000 exprs)
+    // Validation Blueprints
     // ---------------------------------------------------------
     function isValidUserProfile(data) {
       let keys = data.keys().toSet();
@@ -101,6 +193,155 @@ service cloud.firestore {
         data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
         data.added_by is string && data.added_by.size() >= 1 && data.added_by.size() <= 254 &&
         data.added_at is string && data.added_at.size() >= 1 && data.added_at.size() <= 64 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidModulePermMap(m) {
+      return m is map &&
+        m.keys().toSet().hasOnly(['view', 'create', 'edit', 'delete', 'publish', 'approve', 'manage']) &&
+        m.view is bool && m.create is bool && m.edit is bool &&
+        m.delete is bool && m.publish is bool && m.approve is bool && m.manage is bool;
+    }
+
+    function isValidRBACRole(data) {
+      let keys = data.keys().toSet();
+      let pkeys = data.permissions is map ? data.permissions.keys().toSet() : [].toSet();
+      return keys.hasAll([
+          'id', 'name', 'description', 'is_system', 'is_super_admin',
+          'permissions', 'created_at', 'updated_at', 'updatedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        keys.hasOnly([
+          'id', 'name', 'description', 'is_system', 'is_super_admin',
+          'permissions', 'created_at', 'updated_at', 'updatedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidRoleId(data.id) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 100 &&
+        data.description is string && data.description.size() <= 500 &&
+        data.is_system is bool &&
+        data.is_super_admin is bool &&
+        (data.id == 'super_admin' ? data.is_super_admin == true : data.is_super_admin == false) &&
+        data.permissions is map &&
+        pkeys.hasAll(['ipo_management', 'ipo_analysis', 'subscription_data', 'articles', 'employees', 'website_settings', 'seo', 'reports']) &&
+        pkeys.hasOnly(['ipo_management', 'ipo_analysis', 'subscription_data', 'articles', 'employees', 'website_settings', 'seo', 'reports']) &&
+        isValidModulePermMap(data.permissions.ipo_management) &&
+        isValidModulePermMap(data.permissions.ipo_analysis) &&
+        isValidModulePermMap(data.permissions.subscription_data) &&
+        isValidModulePermMap(data.permissions.articles) &&
+        isValidModulePermMap(data.permissions.employees) &&
+        isValidModulePermMap(data.permissions.website_settings) &&
+        isValidModulePermMap(data.permissions.seo) &&
+        isValidModulePermMap(data.permissions.reports) &&
+        data.created_at is string && data.created_at.size() <= 64 &&
+        data.updated_at is string && data.updated_at.size() <= 64 &&
+        data.updatedBy == request.auth.uid &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidEmployee(data) {
+      let keys = data.keys().toSet();
+      return keys.hasAll([
+          'id', 'email', 'full_name', 'role_id', 'status',
+          'created_at', 'updated_at', 'updatedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        keys.hasOnly([
+          'id', 'email', 'full_name', 'department', 'role_id', 'status',
+          'notes', 'added_by', 'uid',
+          'created_at', 'updated_at', 'updatedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        data.id == data.email.lower().replace('[^a-z0-9]', '_') &&
+        data.full_name is string && data.full_name.size() >= 1 && data.full_name.size() <= 120 &&
+        isOptionalString(data, 'department', 100) &&
+        isValidRoleId(data.role_id) &&
+        data.status in ['active', 'inactive'] &&
+        isOptionalString(data, 'notes', 1000) &&
+        isOptionalString(data, 'added_by', 254) &&
+        isOptionalString(data, 'uid', 128) &&
+        data.created_at is string && data.created_at.size() <= 64 &&
+        data.updated_at is string && data.updated_at.size() <= 64 &&
+        data.updatedBy == request.auth.uid &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidEditorialArticle(data) {
+      let keys = data.keys().toSet();
+      return keys.hasAll([
+          'id', 'slug', 'title', 'category', 'summary', 'content',
+          'status', 'approval_status', 'author_name',
+          'created_at', 'updated_at', 'updatedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        keys.hasOnly([
+          'id', 'slug', 'title', 'category', 'summary', 'content',
+          'related_ipo_slug', 'seo_title', 'seo_description', 'seo_keywords',
+          'status', 'approval_status', 'author_id', 'author_name', 'author_email',
+          'published_at', 'approved_by',
+          'created_at', 'updated_at', 'updatedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 160 &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 240 &&
+        data.category in ['ipo_review', 'research', 'market_update', 'seo_guide'] &&
+        data.summary is string && data.summary.size() <= 800 &&
+        data.content is string && data.content.size() >= 1 && data.content.size() <= 40000 &&
+        isOptionalString(data, 'related_ipo_slug', 160) &&
+        isOptionalString(data, 'seo_title', 200) &&
+        isOptionalString(data, 'seo_description', 400) &&
+        isOptionalString(data, 'seo_keywords', 500) &&
+        data.status in ['draft', 'in_review', 'published', 'archived'] &&
+        data.approval_status in ['pending', 'approved', 'rejected'] &&
+        isOptionalString(data, 'author_id', 128) &&
+        data.author_name is string && data.author_name.size() >= 1 && data.author_name.size() <= 120 &&
+        isOptionalString(data, 'author_email', 254) &&
+        isOptionalString(data, 'published_at', 64) &&
+        isOptionalString(data, 'approved_by', 120) &&
+        data.created_at is string && data.created_at.size() <= 64 &&
+        data.updated_at is string && data.updated_at.size() <= 64 &&
+        data.updatedBy == request.auth.uid &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidVisitorEvent(data) {
+      let keys = data.keys().toSet();
+      return keys.hasAll([
+          'id', 'visitor_id', 'session_id', 'event_type', 'platform',
+          'device_type', 'page_path', 'action_label', 'user_type',
+          'created_at', 'createdAt'
+        ]) &&
+        keys.hasOnly([
+          'id', 'visitor_id', 'session_id', 'event_type', 'platform',
+          'device_type', 'page_path', 'page_title', 'action_label',
+          'target_slug', 'metadata_summary', 'referrer', 'user_type',
+          'user_id', 'actor_label', 'created_at', 'createdAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.visitor_id is string && data.visitor_id.size() >= 4 && data.visitor_id.size() <= 80 &&
+        data.visitor_id.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.session_id is string && data.session_id.size() >= 4 && data.session_id.size() <= 80 &&
+        data.session_id.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.event_type in [
+          'page_view', 'ipo_view', 'search', 'filter', 'allotment_check',
+          'watchlist_toggle', 'ipo_apply', 'calculator_use',
+          'auth_login', 'auth_signup', 'external_click', 'contact_submit'
+        ] &&
+        data.platform in ['web_desktop', 'web_mobile', 'web_tablet', 'app_pwa'] &&
+        data.device_type in ['desktop', 'mobile', 'tablet'] &&
+        data.page_path is string && data.page_path.size() >= 1 && data.page_path.size() <= 240 &&
+        isOptionalString(data, 'page_title', 180) &&
+        data.action_label is string && data.action_label.size() >= 1 && data.action_label.size() <= 200 &&
+        isOptionalString(data, 'target_slug', 160) &&
+        isOptionalString(data, 'metadata_summary', 240) &&
+        isOptionalString(data, 'referrer', 240) &&
+        data.user_type in ['guest', 'member', 'staff'] &&
+        (
+          (!isSignedIn() && data.user_type == 'guest' && !('user_id' in data)) ||
+          (isSignedIn() && (!('user_id' in data) || data.user_id == request.auth.uid))
+        ) &&
+        isOptionalString(data, 'actor_label', 120) &&
+        data.created_at is string && data.created_at.size() <= 64 &&
         data.createdAt is timestamp;
     }
 
@@ -241,7 +482,7 @@ service cloud.firestore {
           'created_at', 'updated_at', 'updatedBy', 'createdAt', 'updatedAt'
         ]) &&
         data.id is string && data.id.size() >= 1 && data.id.size() <= 64 &&
-        data.page_key in ['site_chrome', 'home', 'ongoing', 'upcoming', 'unlisted_price', 'listed', 'calendar', 'ipo_detail'] &&
+        data.page_key in ['site_chrome', 'home', 'ongoing', 'upcoming', 'unlisted_price', 'listed', 'calendar', 'ipo_detail', 'founders'] &&
         data.id == data.page_key &&
         data.page_label is string && data.page_label.size() >= 1 && data.page_label.size() <= 200 &&
         data.route_path is string && data.route_path.size() >= 1 && data.route_path.size() <= 120 &&
@@ -255,6 +496,47 @@ service cloud.firestore {
         data.custom_fields is map && data.custom_fields.size() <= 40 &&
         data.extra_sections is list && data.extra_sections.size() <= 30 &&
         data.visibility == 'public' &&
+        data.created_at is string && data.created_at.size() <= 64 &&
+        data.updated_at is string && data.updated_at.size() <= 64 &&
+        data.updatedBy == request.auth.uid &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidFounder(data) {
+      let keys = data.keys().toSet();
+      return keys.hasAll([
+          'id', 'name', 'designation', 'bio', 'sort_order', 'visibility',
+          'created_at', 'updated_at', 'updatedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        keys.hasOnly([
+          'id', 'name', 'designation', 'credentials', 'bio', 'quote',
+          'photo_url', 'photo_caption', 'photo_position',
+          'linkedin_url', 'email', 'sort_order', 'visibility',
+          'created_at', 'updated_at', 'updatedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 140 &&
+        data.designation is string && data.designation.size() >= 1 && data.designation.size() <= 160 &&
+        (!('credentials' in data) || (data.credentials is string && data.credentials.size() <= 200)) &&
+        data.bio is string && data.bio.size() >= 1 && data.bio.size() <= 3000 &&
+        (!('quote' in data) || (data.quote is string && data.quote.size() <= 600)) &&
+        (!('photo_url' in data) || (
+          data.photo_url is string &&
+          data.photo_url.size() <= 450000 &&
+          (
+            data.photo_url.size() == 0 ||
+            (data.photo_url.size() >= 8 && data.photo_url[0:8] == 'https://') ||
+            (data.photo_url.size() >= 7 && data.photo_url[0:7] == 'http://') ||
+            (data.photo_url.size() >= 11 && data.photo_url[0:11] == 'data:image/')
+          )
+        )) &&
+        (!('photo_caption' in data) || (data.photo_caption is string && data.photo_caption.size() <= 240)) &&
+        (!('photo_position' in data) || data.photo_position in ['top', 'upper', 'center']) &&
+        (!('linkedin_url' in data) || (data.linkedin_url is string && data.linkedin_url.size() <= 300)) &&
+        (!('email' in data) || (data.email is string && data.email.size() <= 254)) &&
+        data.sort_order is number && data.sort_order >= 0 && data.sort_order <= 1000 &&
+        data.visibility in ['public', 'hidden'] &&
         data.created_at is string && data.created_at.size() <= 64 &&
         data.updated_at is string && data.updated_at.size() <= 64 &&
         data.updatedBy == request.auth.uid &&
@@ -351,12 +633,37 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidUserWatchlist(data) {
+      let keys = data.keys().toSet();
+      return keys.hasAll([
+          'userId', 'watchedSlugs', 'alertEmail', 'notifyOpen',
+          'notifySubscription', 'notifyAllotment', 'notifyListing',
+          'categories', 'updated_at', 'createdAt', 'updatedAt'
+        ]) &&
+        keys.hasOnly([
+          'userId', 'watchedSlugs', 'alertEmail', 'notifyOpen',
+          'notifySubscription', 'notifyAllotment', 'notifyListing',
+          'categories', 'updated_at', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.userId) &&
+        data.watchedSlugs is list && data.watchedSlugs.size() <= 100 &&
+        data.alertEmail is string && data.alertEmail.size() <= 254 &&
+        data.notifyOpen is bool &&
+        data.notifySubscription is bool &&
+        data.notifyAllotment is bool &&
+        data.notifyListing is bool &&
+        data.categories is list && data.categories.size() >= 1 && data.categories.size() <= 2 &&
+        data.updated_at is string && data.updated_at.size() <= 64 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // ---------------------------------------------------------
     // Collection: /users/{userId} (PII Isolated)
     // ---------------------------------------------------------
     match /users/{userId} {
-      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
-      allow list: if isSignedIn() && (existing().uid == request.auth.uid || isAdmin());
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isSuperAdmin() || hasPerm('employees', 'view'));
+      allow list: if isSignedIn() && (existing().uid == request.auth.uid || isSuperAdmin() || hasPerm('employees', 'view'));
 
       allow create: if isSignedIn() &&
         isValidId(userId) &&
@@ -370,9 +677,9 @@ service cloud.firestore {
             isVerified() &&
             request.auth.token.email is string &&
             incoming().email.lower() == request.auth.token.email.lower() &&
-            (incoming().role == 'user' || isBootstrapAdmin() || isAuthorizedAdminByEmail())
+            (incoming().role == 'user' || isActiveStaff())
           ) ||
-          isAdmin()
+          isSuperAdmin()
         );
 
       allow update: if isSignedIn() &&
@@ -382,19 +689,19 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phone', 'photoURL', 'role', 'isActive', 'updatedAt'])) ||
+          (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phone', 'photoURL', 'role', 'isActive', 'updatedAt'])) ||
           (isOwner(userId) && isVerified() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phone', 'photoURL', 'updatedAt']))
         );
 
-      allow delete: if isAdmin() && isValidId(userId);
+      allow delete: if isSuperAdmin() && isValidId(userId);
     }
 
     // ---------------------------------------------------------
-    // Collection: /admins/{userId}
+    // Collection: /admins/{userId} (Super Admin Managed)
     // ---------------------------------------------------------
     match /admins/{userId} {
-      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
-      allow list: if isAdmin();
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isSuperAdmin());
+      allow list: if isSuperAdmin();
 
       allow create: if isSignedIn() &&
         isValidId(userId) &&
@@ -402,44 +709,167 @@ service cloud.firestore {
         incoming().uid == userId &&
         incoming().grantedBy == request.auth.uid &&
         incoming().createdAt == request.time &&
-        isAdmin();
+        (isSuperAdmin() || (isOwner(userId) && isAuthorizedAdminByEmail()));
 
       allow update: if isSignedIn() &&
         isValidId(userId) &&
         isValidAdminRecord(incoming()) &&
         incoming().uid == existing().uid &&
         incoming().createdAt == existing().createdAt &&
-        isAdmin() &&
+        isSuperAdmin() &&
         incoming().diff(existing()).affectedKeys().hasOnly(['email', 'grantedBy']);
 
-      allow delete: if isAdmin() && isValidId(userId);
+      allow delete: if isSuperAdmin() && isValidId(userId);
     }
 
     // ---------------------------------------------------------
-    // Collection: /authorized_admins/{emailKey} (Admin-Only)
+    // Collection: /authorized_admins/{emailKey} (Super Admin Managed)
     // ---------------------------------------------------------
     match /authorized_admins/{emailKey} {
-      allow get: if isAdmin() && isValidId(emailKey);
-      allow list: if isAdmin();
+      allow get: if isSignedIn() && isValidId(emailKey) && (isSuperAdmin() || (isVerified() && request.auth.token.email is string && emailKey == userEmailKey()));
+      allow list: if isSuperAdmin();
 
       allow create: if isSignedIn() &&
         isValidId(emailKey) &&
         isValidAuthorizedAdmin(incoming()) &&
         incoming().id == emailKey &&
         incoming().createdAt == request.time &&
-        isAdmin();
+        isSuperAdmin();
 
       allow update: if false;
 
-      allow delete: if isAdmin() && isValidId(emailKey);
+      allow delete: if isSuperAdmin() && isValidId(emailKey);
     }
 
     // ---------------------------------------------------------
-    // Collection: /ipos/{ipoId}
+    // Collection: /rbac_roles/{roleId} (Super Admin Write, Staff Read)
+    // ---------------------------------------------------------
+    match /rbac_roles/{roleId} {
+      allow get: if isValidRoleId(roleId) && isActiveStaff();
+      allow list: if isActiveStaff();
+
+      allow create: if isSignedIn() &&
+        isValidRoleId(roleId) &&
+        isValidRBACRole(incoming()) &&
+        incoming().id == roleId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isSuperAdmin();
+
+      allow update: if isSignedIn() &&
+        isValidRoleId(roleId) &&
+        roleId != 'super_admin' &&
+        isValidRBACRole(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().is_system == existing().is_system &&
+        incoming().is_super_admin == false &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isSuperAdmin() &&
+        !incoming().diff(existing()).affectedKeys().hasAny(['id', 'is_system', 'is_super_admin', 'created_at', 'createdAt']);
+
+      allow delete: if isValidRoleId(roleId) &&
+        isSuperAdmin() &&
+        existing().is_system == false &&
+        roleId != 'super_admin';
+    }
+
+    // ---------------------------------------------------------
+    // Collection: /employees/{employeeId} (RBAC Managed, Anti-Escalation)
+    // ---------------------------------------------------------
+    match /employees/{employeeId} {
+      allow get: if isValidId(employeeId) && isVerified() && (
+        (request.auth.token.email is string && employeeId == userEmailKey()) ||
+        isSuperAdmin() ||
+        hasPerm('employees', 'view')
+      );
+      allow list: if isSuperAdmin() || hasPerm('employees', 'view');
+
+      allow create: if isSignedIn() &&
+        isValidId(employeeId) &&
+        isValidEmployee(incoming()) &&
+        incoming().id == employeeId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        // Prevent self-creation/escalation unless Super Admin
+        (employeeId != userEmailKey() || isSuperAdmin()) &&
+        // Only Super Admin may assign Super Admin role
+        (incoming().role_id != 'super_admin' || isSuperAdmin()) &&
+        (isSuperAdmin() || hasPerm('employees', 'create') || hasPerm('employees', 'manage'));
+
+      allow update: if isSignedIn() &&
+        isValidId(employeeId) &&
+        isValidEmployee(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        !incoming().diff(existing()).affectedKeys().hasAny(['id', 'email', 'created_at', 'createdAt']) &&
+        // Primary owner account cannot be demoted or deactivated
+        existing().email.lower() != 'milanpatadia8@gmail.com' &&
+        // Employees can NEVER modify or elevate their own record
+        employeeId != userEmailKey() &&
+        // Only Super Admin can modify an existing Super Admin or assign Super Admin role
+        ((existing().role_id != 'super_admin' && incoming().role_id != 'super_admin') || isSuperAdmin()) &&
+        (isSuperAdmin() || hasPerm('employees', 'edit') || hasPerm('employees', 'manage'));
+
+      allow delete: if isValidId(employeeId) &&
+        existing().email.lower() != 'milanpatadia8@gmail.com' &&
+        employeeId != userEmailKey() &&
+        (existing().role_id != 'super_admin' || isSuperAdmin()) &&
+        (isSuperAdmin() || hasPerm('employees', 'delete') || hasPerm('employees', 'manage'));
+    }
+
+    // ---------------------------------------------------------
+    // Collection: /articles/{articleId} (RBAC Articles & SEO)
+    // ---------------------------------------------------------
+    match /articles/{articleId} {
+      allow get: if isValidId(articleId) && (
+        existing().status == 'published' ||
+        hasPerm('articles', 'view') ||
+        hasPerm('ipo_analysis', 'view') ||
+        hasPerm('seo', 'view')
+      );
+      allow list: if existing().status == 'published' ||
+        hasPerm('articles', 'view') ||
+        hasPerm('ipo_analysis', 'view') ||
+        hasPerm('seo', 'view');
+
+      allow create: if isSignedIn() &&
+        isValidId(articleId) &&
+        isValidEditorialArticle(incoming()) &&
+        incoming().id == articleId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        hasPerm('articles', 'create') &&
+        (incoming().status != 'published' || hasPerm('articles', 'publish')) &&
+        (incoming().approval_status != 'approved' || hasPerm('articles', 'approve'));
+
+      allow update: if isSignedIn() &&
+        isValidId(articleId) &&
+        isValidEditorialArticle(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        !incoming().diff(existing()).affectedKeys().hasAny(['id', 'created_at', 'createdAt']) &&
+        (
+          hasPerm('articles', 'edit') ||
+          (hasPerm('seo', 'edit') && incoming().diff(existing()).affectedKeys().hasOnly(['seo_title', 'seo_description', 'seo_keywords', 'updated_at', 'updatedBy', 'updatedAt'])) ||
+          (hasPerm('articles', 'publish') && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'published_at', 'updated_at', 'updatedBy', 'updatedAt'])) ||
+          (hasPerm('articles', 'approve') && incoming().diff(existing()).affectedKeys().hasOnly(['approval_status', 'approved_by', 'updated_at', 'updatedBy', 'updatedAt']))
+        ) &&
+        (incoming().status == existing().status || incoming().status != 'published' || hasPerm('articles', 'publish')) &&
+        (incoming().approval_status == existing().approval_status || incoming().approval_status != 'approved' || hasPerm('articles', 'approve'));
+
+      allow delete: if isValidId(articleId) && hasPerm('articles', 'delete');
+    }
+
+    // ---------------------------------------------------------
+    // Collection: /ipos/{ipoId} (Public Read, RBAC Module Write)
     // ---------------------------------------------------------
     match /ipos/{ipoId} {
-      allow get: if isValidId(ipoId) && (existing().visibility == 'members' || isAdmin());
-      allow list: if existing().visibility == 'members' || isAdmin();
+      allow get: if isValidId(ipoId) && (existing().visibility == 'members' || isActiveStaff());
+      allow list: if existing().visibility == 'members' || isActiveStaff();
 
       allow create: if isSignedIn() &&
         isValidId(ipoId) &&
@@ -447,7 +877,7 @@ service cloud.firestore {
         incoming().id == ipoId &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
-        isAdmin();
+        hasPerm('ipo_management', 'create');
 
       allow update: if isSignedIn() &&
         isValidId(ipoId) &&
@@ -456,18 +886,28 @@ service cloud.firestore {
         incoming().company_id == existing().company_id &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        isAdmin() &&
-        !incoming().diff(existing()).affectedKeys().hasAny(['id', 'company_id', 'created_at', 'createdAt']);
+        !incoming().diff(existing()).affectedKeys().hasAny(['id', 'company_id', 'created_at', 'createdAt']) &&
+        (
+          hasPerm('ipo_management', 'edit') ||
+          (
+            (hasPerm('ipo_analysis', 'create') || hasPerm('ipo_analysis', 'edit') || hasPerm('ipo_analysis', 'delete')) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['latest_gmp', 'previous_gmp', 'gmp_history', 'data_verified_at', 'updated_at', 'updatedBy', 'updatedAt'])
+          ) ||
+          (
+            (hasPerm('subscription_data', 'create') || hasPerm('subscription_data', 'edit')) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['latest_subscription', 'subscription_history', 'data_verified_at', 'updated_at', 'updatedBy', 'updatedAt'])
+          )
+        );
 
-      allow delete: if isAdmin() && isValidId(ipoId);
+      allow delete: if isValidId(ipoId) && hasPerm('ipo_management', 'delete');
     }
 
     // ---------------------------------------------------------
-    // Collection: /clients/{clientId} (Admin-Only PII & Fees Ledger)
+    // Collection: /clients/{clientId} (Reports / Admin Private Ledger)
     // ---------------------------------------------------------
     match /clients/{clientId} {
-      allow get: if isAdmin() && isValidId(clientId);
-      allow list: if isAdmin();
+      allow get: if isValidId(clientId) && hasPerm('reports', 'view');
+      allow list: if hasPerm('reports', 'view');
 
       allow create: if isSignedIn() &&
         isValidId(clientId) &&
@@ -475,7 +915,7 @@ service cloud.firestore {
         incoming().id == clientId &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
-        isAdmin();
+        (isSuperAdmin() || hasPerm('reports', 'create') || hasPerm('reports', 'manage'));
 
       allow update: if isSignedIn() &&
         isValidId(clientId) &&
@@ -483,18 +923,18 @@ service cloud.firestore {
         incoming().id == existing().id &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        isAdmin() &&
-        !incoming().diff(existing()).affectedKeys().hasAny(['id', 'created_at', 'createdAt']);
+        !incoming().diff(existing()).affectedKeys().hasAny(['id', 'created_at', 'createdAt']) &&
+        (isSuperAdmin() || hasPerm('reports', 'edit') || hasPerm('reports', 'manage'));
 
-      allow delete: if isAdmin() && isValidId(clientId);
+      allow delete: if isValidId(clientId) && (isSuperAdmin() || hasPerm('reports', 'delete') || hasPerm('reports', 'manage'));
     }
 
     // ---------------------------------------------------------
-    // Collection: /site_policies/{policyId} (Public Read, Admin Manage)
+    // Collection: /site_policies/{policyId} (Public Read, SUPER ADMIN ONLY Write)
     // ---------------------------------------------------------
     match /site_policies/{policyId} {
-      allow get: if isValidId(policyId) && (existing().visibility == 'public' || isAdmin());
-      allow list: if existing().visibility == 'public' || isAdmin();
+      allow get: if isValidId(policyId) && (existing().visibility == 'public' || isSuperAdmin());
+      allow list: if existing().visibility == 'public' || isSuperAdmin();
 
       allow create: if isSignedIn() &&
         isValidId(policyId) &&
@@ -502,7 +942,7 @@ service cloud.firestore {
         incoming().id == policyId &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
-        isAdmin();
+        isSuperAdmin();
 
       allow update: if isSignedIn() &&
         isValidId(policyId) &&
@@ -510,18 +950,18 @@ service cloud.firestore {
         incoming().id == existing().id &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        isAdmin() &&
+        isSuperAdmin() &&
         !incoming().diff(existing()).affectedKeys().hasAny(['id', 'created_at', 'createdAt']);
 
-      allow delete: if isAdmin() && isValidId(policyId);
+      allow delete: if isSuperAdmin() && isValidId(policyId);
     }
 
     // ---------------------------------------------------------
-    // Collection: /site_pages/{pageId} (Public Read, Admin Manage)
+    // Collection: /site_pages/{pageId} (Public Read, SUPER ADMIN ONLY Write)
     // ---------------------------------------------------------
     match /site_pages/{pageId} {
-      allow get: if isValidId(pageId) && (existing().visibility == 'public' || isAdmin());
-      allow list: if existing().visibility == 'public' || isAdmin();
+      allow get: if isValidId(pageId) && (existing().visibility == 'public' || isSuperAdmin());
+      allow list: if existing().visibility == 'public' || isSuperAdmin();
 
       allow create: if isSignedIn() &&
         isValidId(pageId) &&
@@ -529,7 +969,7 @@ service cloud.firestore {
         incoming().id == pageId &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
-        isAdmin();
+        isSuperAdmin();
 
       allow update: if isSignedIn() &&
         isValidId(pageId) &&
@@ -538,25 +978,52 @@ service cloud.firestore {
         incoming().page_key == existing().page_key &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        isAdmin() &&
+        isSuperAdmin() &&
         !incoming().diff(existing()).affectedKeys().hasAny(['id', 'page_key', 'created_at', 'createdAt']);
 
-      allow delete: if isAdmin() && isValidId(pageId);
+      allow delete: if isSuperAdmin() && isValidId(pageId);
+    }
+
+    // ---------------------------------------------------------
+    // Collection: /founders/{founderId} (Public Read, SUPER ADMIN ONLY Write)
+    // ---------------------------------------------------------
+    match /founders/{founderId} {
+      allow get: if isValidId(founderId) && (existing().visibility == 'public' || isSuperAdmin());
+      allow list: if existing().visibility == 'public' || isSuperAdmin();
+
+      allow create: if isSignedIn() &&
+        isValidId(founderId) &&
+        isValidFounder(incoming()) &&
+        incoming().id == founderId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isSuperAdmin();
+
+      allow update: if isSignedIn() &&
+        isValidId(founderId) &&
+        isValidFounder(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isSuperAdmin() &&
+        !incoming().diff(existing()).affectedKeys().hasAny(['id', 'created_at', 'createdAt']);
+
+      allow delete: if isSuperAdmin() && isValidId(founderId);
     }
 
     // ---------------------------------------------------------
     // Collection: /audit_logs/{logId} (Immutable Append-Only)
     // ---------------------------------------------------------
     match /audit_logs/{logId} {
-      allow get: if isAdmin() && isValidId(logId);
-      allow list: if isAdmin();
+      allow get: if isValidId(logId) && (isSuperAdmin() || hasPerm('reports', 'view'));
+      allow list: if isSuperAdmin() || hasPerm('reports', 'view');
 
       allow create: if isSignedIn() &&
         isValidId(logId) &&
         isValidAuditLog(incoming()) &&
         incoming().id == logId &&
         incoming().createdAt == request.time &&
-        isAdmin();
+        isActiveStaff();
 
       allow update, delete: if false;
     }
@@ -565,15 +1032,15 @@ service cloud.firestore {
     // Collection: /feed_runs/{runId}
     // ---------------------------------------------------------
     match /feed_runs/{runId} {
-      allow get: if isAdmin() && isValidId(runId);
-      allow list: if isAdmin();
+      allow get: if isValidId(runId) && (hasPerm('reports', 'view') || hasPerm('ipo_management', 'view'));
+      allow list: if hasPerm('reports', 'view') || hasPerm('ipo_management', 'view');
 
       allow create: if isSignedIn() &&
         isValidId(runId) &&
         isValidFeedRun(incoming()) &&
         incoming().id == runId &&
         incoming().createdAt == request.time &&
-        isAdmin();
+        (hasPerm('ipo_management', 'create') || hasPerm('ipo_management', 'edit'));
 
       allow update, delete: if false;
     }
@@ -582,20 +1049,20 @@ service cloud.firestore {
     // Collection: /app_settings/{settingId}
     // ---------------------------------------------------------
     match /app_settings/{settingId} {
-      allow get: if isValidId(settingId) && (settingId == 'global' || isAdmin());
+      allow get: if isValidId(settingId) && (settingId == 'global' || hasPerm('website_settings', 'view'));
       allow list: if false;
 
       allow create: if isSignedIn() &&
         isValidId(settingId) &&
         isValidAppSettings(incoming()) &&
         incoming().updatedAt == request.time &&
-        isAdmin();
+        (isSuperAdmin() || hasPerm('website_settings', 'edit') || hasPerm('website_settings', 'manage'));
 
       allow update: if isSignedIn() &&
         isValidId(settingId) &&
         isValidAppSettings(incoming()) &&
         incoming().updatedAt == request.time &&
-        isAdmin() &&
+        (isSuperAdmin() || hasPerm('website_settings', 'edit') || hasPerm('website_settings', 'manage')) &&
         incoming().diff(existing()).affectedKeys().hasOnly(['gmpStalenessHours', 'subStalenessHours', 'seeded', 'policiesCustomized', 'updatedBy', 'updatedAt']);
 
       allow delete: if false;
@@ -605,8 +1072,8 @@ service cloud.firestore {
     // Collection: /ipo_applications/{applicationId} (End-User Private)
     // ---------------------------------------------------------
     match /ipo_applications/{applicationId} {
-      allow get: if isSignedIn() && isValidId(applicationId) && (existing().userId == request.auth.uid || isAdmin());
-      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow get: if isSignedIn() && isValidId(applicationId) && (existing().userId == request.auth.uid || isSuperAdmin() || hasPerm('reports', 'view'));
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isSuperAdmin() || hasPerm('reports', 'view'));
 
       allow create: if isSignedIn() &&
         isVerified() &&
@@ -631,10 +1098,53 @@ service cloud.firestore {
         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
         (
           (existing().userId == request.auth.uid && existing().status == 'submitted' && incoming().status == 'cancelled') ||
-          isAdmin()
+          isSuperAdmin() ||
+          hasPerm('reports', 'manage')
         );
 
-      allow delete: if isAdmin() && isValidId(applicationId);
+      allow delete: if isSuperAdmin() && isValidId(applicationId);
+    }
+
+    // ---------------------------------------------------------
+    // Collection: /user_watchlists/{userId} (Owner-Only Watchlist & Alerts)
+    // ---------------------------------------------------------
+    match /user_watchlists/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isSuperAdmin());
+      allow list: if isSuperAdmin();
+
+      allow create: if isSignedIn() &&
+        isVerified() &&
+        isOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserWatchlist(incoming()) &&
+        incoming().userId == userId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn() &&
+        isVerified() &&
+        isOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserWatchlist(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isSuperAdmin());
+    }
+
+    // ---------------------------------------------------------
+    // Collection: /visitor_events/{eventId} (Append-Only Website & App Analytics)
+    // ---------------------------------------------------------
+    match /visitor_events/{eventId} {
+      allow get, list: if isSuperAdmin() || hasPerm('reports', 'view');
+
+      allow create: if isValidId(eventId) &&
+        isValidVisitorEvent(incoming()) &&
+        incoming().id == eventId &&
+        incoming().createdAt == request.time;
+
+      allow update, delete: if false;
     }
   }
 }

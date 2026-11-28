@@ -1,23 +1,42 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { IPO, IPOCategory } from '../types/ipo';
 import { api } from '../lib/api';
 import {
   calculateListingGain,
   calculateListingGainPercentage,
-  formatINR,
   formatCrores,
   formatIndianDate,
-  getValidDocUrl,
-  SEBI_PUBLIC_ISSUES_URL,
 } from '../lib/calculations';
 import { ListingGainChart } from '../components/ListingGainChart';
 import { useSitePageContent } from '../lib/siteContent';
 import { PageNoticeBanner, PageExtraSections } from '../components/PageCustomSections';
-import { Search, ArrowUpDown, Filter, ChevronRight, FileText, ExternalLink } from 'lucide-react';
+import { Breadcrumbs } from '../components/Breadcrumbs';
+import { WatchlistButton } from '../components/WatchlistButton';
+import { SEOContentBlock } from '../components/SEOContentBlock';
+import {
+  usePageSEO,
+  buildBreadcrumbSchema,
+  buildCollectionSchema,
+  buildFAQSchema,
+} from '../lib/seo';
+import { Search } from 'lucide-react';
 
 interface ListedIPOsPageProps {
   navigate: (route: string) => void;
 }
+
+const LISTED_FAQS = [
+  {
+    question: 'How is IPO listing gain percentage calculated?',
+    answer:
+      'Listing gain percentage is calculated as ((Listing Price − Issue Price) / Issue Price) × 100 using the official opening/listing debut price on NSE or BSE.',
+  },
+  {
+    question: 'What time do newly listed IPO shares start trading in India?',
+    answer:
+      'On listing day, NSE and BSE run a Special Pre-Open Session (SPOS) from 9:00 AM to 9:45 AM IST for price discovery, followed by order matching from 9:45 AM to 10:00 AM, and regular trading begins at 10:00 AM IST.',
+  },
+];
 
 export const ListedIPOsPage: React.FC<ListedIPOsPageProps> = ({ navigate }) => {
   const pageContent = useSitePageContent('listed');
@@ -90,8 +109,48 @@ export const ListedIPOsPage: React.FC<ListedIPOsPageProps> = ({ navigate }) => {
     }
   });
 
+  const breadcrumbs = useMemo(
+    () => [
+      { label: 'Home', path: '/' },
+      { label: 'Listed IPO Performance', path: '/ipo/listed' },
+    ],
+    []
+  );
+
+  usePageSEO({
+    title: 'Recently Listed IPOs & Listing Day Gains India',
+    description:
+      'Track verified NSE and BSE IPO listing performance in India. Compare issue prices, debut listing prices, first-day listing gains, and Mainboard vs. SME returns.',
+    path: '/ipo/listed',
+    keywords: [
+      'Recently Listed IPOs',
+      'IPO Listing Gains India',
+      'NSE BSE IPO Performance',
+      'Mainboard IPO Listing Returns',
+      'SME IPO Listing Gains',
+    ],
+    structuredData: [
+      buildBreadcrumbSchema(breadcrumbs),
+      buildCollectionSchema({
+        name: 'Recently Listed IPOs in India',
+        description: 'Verified NSE and BSE IPO listing debut performance.',
+        path: '/ipo/listed',
+        ipos,
+      }),
+      buildFAQSchema(LISTED_FAQS),
+    ],
+  });
+
+  const handleLinkClick = (e: React.MouseEvent<HTMLAnchorElement>, path: string) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    e.preventDefault();
+    navigate(path);
+  };
+
   return (
-    <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-8">
+    <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-8 sm:py-10 space-y-8">
+      <Breadcrumbs items={breadcrumbs} navigate={navigate} />
+
       {/* Page Header */}
       <div className="space-y-2 border-b border-[#E6DFD3] pb-6">
         {pageContent.eyebrow && (
@@ -238,15 +297,27 @@ export const ListedIPOsPage: React.FC<ListedIPOsPageProps> = ({ navigate }) => {
                     className="hover:bg-[#FAF7F1] transition-colors cursor-pointer group"
                   >
                     <td className="py-4 px-4">
-                      <div className="font-semibold text-[#1C1917] group-hover:text-[#14532D] transition-colors text-sm sm:text-[15px]">
-                        {ipo.company?.name || ipo.slug}
-                      </div>
-                      <div className="text-xs text-[#57534E] flex items-center gap-1.5 mt-0.5">
-                        <span className={ipo.category === 'SME' ? 'text-[#9A5B13] font-medium' : 'text-[#14532D] font-medium'}>
-                          {ipo.category}
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span>{ipo.exchange}</span>
+                      <div className="flex items-start gap-2">
+                        <WatchlistButton slug={ipo.slug} companyName={ipo.company?.name} />
+                        <div>
+                          <a
+                            href={`/ipo/${ipo.slug}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleLinkClick(e, `/ipo/${ipo.slug}`);
+                            }}
+                            className="font-semibold text-[#1C1917] group-hover:text-[#14532D] transition-colors text-sm sm:text-[15px] block"
+                          >
+                            {ipo.company?.name || ipo.slug}
+                          </a>
+                          <div className="text-xs text-[#57534E] flex items-center gap-1.5 mt-0.5">
+                            <span className={ipo.category === 'SME' ? 'text-[#9A5B13] font-medium' : 'text-[#14532D] font-medium'}>
+                              {ipo.category}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span>{ipo.exchange}</span>
+                          </div>
+                        </div>
                       </div>
                     </td>
 
@@ -303,6 +374,33 @@ export const ListedIPOsPage: React.FC<ListedIPOsPageProps> = ({ navigate }) => {
       </div>
 
       <PageExtraSections sections={pageContent.extra_sections} />
+
+      <SEOContentBlock
+        faqs={LISTED_FAQS}
+        relatedLinks={[
+          {
+            label: 'Open IPOs Today',
+            description: 'Live bidding issues and real-time subscription multiples.',
+            path: '/ipo/ongoing',
+          },
+          {
+            label: 'Upcoming IPOs',
+            description: 'Next Mainboard & SME public offerings on NSE & BSE.',
+            path: '/ipo/upcoming',
+          },
+          {
+            label: 'IPO Allotment Status',
+            description: 'Official registrar links for recent IPO issues.',
+            path: '/ipo/allotment',
+          },
+          {
+            label: 'IPO Calendar',
+            description: 'Upcoming listing and allotment dates.',
+            path: '/calendar',
+          },
+        ]}
+        navigate={navigate}
+      />
     </div>
   );
 };

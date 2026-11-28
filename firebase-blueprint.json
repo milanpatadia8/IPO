@@ -444,7 +444,7 @@
         },
         "page_key": {
           "type": "string",
-          "enum": ["site_chrome", "home", "ongoing", "upcoming", "unlisted_price", "listed", "calendar", "ipo_detail"]
+          "enum": ["site_chrome", "home", "ongoing", "upcoming", "unlisted_price", "listed", "calendar", "ipo_detail", "founders"]
         },
         "page_label": { "type": "string", "maxLength": 200 },
         "route_path": { "type": "string", "maxLength": 120 },
@@ -541,6 +541,335 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "UserWatchlist": {
+      "title": "UserWatchlist",
+      "description": "User-private saved IPO watchlist slugs and IPO milestone alert preferences",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID owning this watchlist",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "watchedSlugs": {
+          "type": "array",
+          "description": "Saved IPO slug identifiers"
+        },
+        "alertEmail": {
+          "type": "string",
+          "description": "Optional email address for IPO milestone alerts",
+          "maxLength": 254
+        },
+        "notifyOpen": { "type": "boolean" },
+        "notifySubscription": { "type": "boolean" },
+        "notifyAllotment": { "type": "boolean" },
+        "notifyListing": { "type": "boolean" },
+        "categories": {
+          "type": "array",
+          "description": "Preferred IPO segments (Mainboard, SME)"
+        },
+        "updated_at": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "watchedSlugs",
+        "alertEmail",
+        "notifyOpen",
+        "notifySubscription",
+        "notifyAllotment",
+        "notifyListing",
+        "categories",
+        "updated_at",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "FounderProfile": {
+      "title": "FounderProfile",
+      "description": "Publicly readable, admin-managed founder editorial profile with sharp-edged portrait photograph, designation, credentials, and biography",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": { "type": "string", "maxLength": 140 },
+        "designation": { "type": "string", "maxLength": 160 },
+        "credentials": { "type": "string", "maxLength": 200 },
+        "bio": { "type": "string", "maxLength": 3000 },
+        "quote": { "type": "string", "maxLength": 600 },
+        "photo_url": { "type": "string", "maxLength": 450000 },
+        "photo_caption": { "type": "string", "maxLength": 240 },
+        "photo_position": {
+          "type": "string",
+          "enum": ["top", "upper", "center"]
+        },
+        "linkedin_url": { "type": "string", "maxLength": 300 },
+        "email": { "type": "string", "maxLength": 254 },
+        "sort_order": { "type": "number" },
+        "visibility": {
+          "type": "string",
+          "enum": ["public", "hidden"]
+        },
+        "created_at": { "type": "string", "maxLength": 64 },
+        "updated_at": { "type": "string", "maxLength": 64 },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "name",
+        "designation",
+        "bio",
+        "sort_order",
+        "visibility",
+        "created_at",
+        "updated_at",
+        "updatedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RBACRole": {
+      "title": "RBACRole",
+      "description": "Role-Based Access Control role definition with module-level action permissions matrix managed exclusively by Super Admin",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-z0-9_\\-]+$"
+        },
+        "name": { "type": "string", "maxLength": 100 },
+        "description": { "type": "string", "maxLength": 500 },
+        "is_system": { "type": "boolean" },
+        "is_super_admin": { "type": "boolean" },
+        "permissions": {
+          "type": "object",
+          "description": "Map of RBAC modules to action booleans (view, create, edit, delete, publish, approve, manage)"
+        },
+        "created_at": { "type": "string", "maxLength": 64 },
+        "updated_at": { "type": "string", "maxLength": 64 },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "name",
+        "description",
+        "is_system",
+        "is_super_admin",
+        "permissions",
+        "created_at",
+        "updated_at",
+        "updatedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "EmployeeAccount": {
+      "title": "EmployeeAccount",
+      "description": "Managed IPO Insiders employee record linking a verified email identity to an RBAC role and active/inactive status",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Deterministic sanitized lowercase email key",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "full_name": { "type": "string", "maxLength": 120 },
+        "department": { "type": "string", "maxLength": 100 },
+        "role_id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-z0-9_\\-]+$"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "inactive"]
+        },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "added_by": { "type": "string", "maxLength": 254 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "created_at": { "type": "string", "maxLength": 64 },
+        "updated_at": { "type": "string", "maxLength": 64 },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "email",
+        "full_name",
+        "role_id",
+        "status",
+        "created_at",
+        "updated_at",
+        "updatedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "EditorialArticle": {
+      "title": "EditorialArticle",
+      "description": "IPO research article, market update, or editorial guide with workflow status, approval state, and SEO metadata",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "slug": {
+          "type": "string",
+          "maxLength": 160,
+          "pattern": "^[a-z0-9\\-]+$"
+        },
+        "title": { "type": "string", "maxLength": 240 },
+        "category": {
+          "type": "string",
+          "enum": ["ipo_review", "research", "market_update", "seo_guide"]
+        },
+        "summary": { "type": "string", "maxLength": 800 },
+        "content": { "type": "string", "maxLength": 40000 },
+        "related_ipo_slug": { "type": "string", "maxLength": 160 },
+        "seo_title": { "type": "string", "maxLength": 200 },
+        "seo_description": { "type": "string", "maxLength": 400 },
+        "seo_keywords": { "type": "string", "maxLength": 500 },
+        "status": {
+          "type": "string",
+          "enum": ["draft", "in_review", "published", "archived"]
+        },
+        "approval_status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"]
+        },
+        "author_id": { "type": "string", "maxLength": 128 },
+        "author_name": { "type": "string", "maxLength": 120 },
+        "author_email": { "type": "string", "maxLength": 254 },
+        "published_at": { "type": "string", "maxLength": 64 },
+        "approved_by": { "type": "string", "maxLength": 120 },
+        "created_at": { "type": "string", "maxLength": 64 },
+        "updated_at": { "type": "string", "maxLength": 64 },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "slug",
+        "title",
+        "category",
+        "summary",
+        "content",
+        "status",
+        "approval_status",
+        "author_name",
+        "created_at",
+        "updated_at",
+        "updatedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "VisitorEvent": {
+      "title": "VisitorEvent",
+      "description": "Append-only website and installed app visitor session and activity event for Admin Analytics",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "visitor_id": {
+          "type": "string",
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "session_id": {
+          "type": "string",
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "event_type": {
+          "type": "string",
+          "enum": [
+            "page_view",
+            "ipo_view",
+            "search",
+            "filter",
+            "allotment_check",
+            "watchlist_toggle",
+            "ipo_apply",
+            "calculator_use",
+            "auth_login",
+            "auth_signup",
+            "external_click",
+            "contact_submit"
+          ]
+        },
+        "platform": {
+          "type": "string",
+          "enum": ["web_desktop", "web_mobile", "web_tablet", "app_pwa"]
+        },
+        "device_type": {
+          "type": "string",
+          "enum": ["desktop", "mobile", "tablet"]
+        },
+        "page_path": { "type": "string", "maxLength": 240 },
+        "page_title": { "type": "string", "maxLength": 180 },
+        "action_label": { "type": "string", "maxLength": 200 },
+        "target_slug": { "type": "string", "maxLength": 160 },
+        "metadata_summary": { "type": "string", "maxLength": 240 },
+        "referrer": { "type": "string", "maxLength": 240 },
+        "user_type": {
+          "type": "string",
+          "enum": ["guest", "member", "staff"]
+        },
+        "user_id": { "type": "string", "maxLength": 128 },
+        "actor_label": { "type": "string", "maxLength": 120 },
+        "created_at": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "visitor_id",
+        "session_id",
+        "event_type",
+        "platform",
+        "device_type",
+        "page_path",
+        "action_label",
+        "user_type",
+        "created_at",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -548,37 +877,57 @@
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "Private user profiles and role records"
     },
+    "/user_watchlists/{userId}": {
+      "schema": { "$ref": "#/entities/UserWatchlist" },
+      "description": "Private per-user saved IPO watchlists and alert preferences"
+    },
     "/admins/{userId}": {
       "schema": { "$ref": "#/entities/AdminRecord" },
       "description": "Trusted admin role registry"
     },
     "/authorized_admins/{emailKey}": {
       "schema": { "$ref": "#/entities/AuthorizedAdminRecord" },
-      "description": "Admin-authorized email allowlist granting Admin access automatically on sign-in"
+      "description": "Super Admin-authorized legacy email allowlist"
+    },
+    "/rbac_roles/{roleId}": {
+      "schema": { "$ref": "#/entities/RBACRole" },
+      "description": "Super Admin-managed RBAC role definitions and module-action permission matrices"
+    },
+    "/employees/{employeeId}": {
+      "schema": { "$ref": "#/entities/EmployeeAccount" },
+      "description": "Employee accounts with assigned RBAC roles and activation status"
+    },
+    "/articles/{articleId}": {
+      "schema": { "$ref": "#/entities/EditorialArticle" },
+      "description": "IPO analysis articles, research notes, and SEO metadata managed via RBAC"
     },
     "/ipos/{ipoId}": {
       "schema": { "$ref": "#/entities/IPORecord" },
-      "description": "Publicly readable, admin-managed Indian IPO catalog with unlisted price, subscription, quotas, lot limits, and listing results"
+      "description": "Publicly readable, RBAC-managed Indian IPO catalog with unlisted price, subscription, quotas, lot limits, and listing results"
     },
     "/clients/{clientId}": {
       "schema": { "$ref": "#/entities/ClientRecord" },
-      "description": "Admin-only private client directory and fee payment ledger"
+      "description": "Private client directory and fee payment ledger"
     },
     "/site_policies/{policyId}": {
       "schema": { "$ref": "#/entities/SitePolicyDocument" },
-      "description": "Publicly readable, admin-managed terms of use, privacy policy, SEBI disclaimers, and disclosure pages"
+      "description": "Publicly readable, Super Admin-managed terms of use, privacy policy, SEBI disclaimers, and disclosure pages"
     },
     "/site_pages/{pageId}": {
       "schema": { "$ref": "#/entities/SitePageContent" },
-      "description": "Publicly readable, admin-managed page headings, labels, notices, and custom sections for all website pages"
+      "description": "Publicly readable, Super Admin-managed page headings, labels, notices, and custom sections for all website pages"
+    },
+    "/founders/{founderId}": {
+      "schema": { "$ref": "#/entities/FounderProfile" },
+      "description": "Publicly readable, Super Admin-managed editorial founder profiles and portrait photographs"
     },
     "/ipo_applications/{applicationId}": {
       "schema": { "$ref": "#/entities/IPOApplication" },
-      "description": "Authenticated end-user IPO applications (strictly isolated by userId or admin)"
+      "description": "Authenticated end-user IPO applications (strictly isolated by userId or authorized staff)"
     },
     "/audit_logs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLogEntry" },
-      "description": "Immutable administrative audit logs"
+      "description": "Immutable append-only administrative and RBAC audit logs"
     },
     "/feed_runs/{runId}": {
       "schema": { "$ref": "#/entities/FeedRunEntry" },
@@ -587,6 +936,10 @@
     "/app_settings/{settingId}": {
       "schema": { "$ref": "#/entities/AppSettings" },
       "description": "Global application settings and staleness thresholds"
+    },
+    "/visitor_events/{eventId}": {
+      "schema": { "$ref": "#/entities/VisitorEvent" },
+      "description": "Append-only website and installed app visitor analytics and user activity log (readable only by staff with reports.view)"
     }
   }
 }
